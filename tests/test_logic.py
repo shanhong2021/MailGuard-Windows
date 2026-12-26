@@ -17,6 +17,20 @@ from mail_guard.imap_client import NetworkError, decode_mutf7, encode_mutf7, par
 from mail_guard.storage import Storage
 
 
+def fake_fetch_response(uid_to_raw: dict[str, bytes], uid_set: str):
+    """模拟 IMAP UID FETCH 批量头部响应，供 fetch_headers_batch 解析。"""
+    out = []
+    for uid in uid_set.split(","):
+        raw = uid_to_raw.get(uid)
+        if raw is None:
+            continue
+        meta = (f"{uid} (UID {uid} FLAGS () BODY[HEADER.FIELDS (FROM SUBJECT DATE)] "
+                + "{" + str(len(raw)) + "}").encode("ascii")
+        out.append((meta, raw))
+        out.append(b")")
+    return ("OK", out) if out else ("OK", [None])
+
+
 def build_raw_mail(sender: str, subject: str, body: str, charset: str = "utf-8") -> bytes:
     from email.header import Header
     from email.mime.text import MIMEText
@@ -193,12 +207,14 @@ class TestEngine(unittest.TestCase):
         self.acc = self.s.add_account({"provider": "Gmail", "username": "me@gmail.com", "auth_code": "app"})
         self.logs = []
         self.panels = {}
+        self.panel_events = []
         self.engine = Engine(
             self.s,
             lambda lvl, label, msg: self.logs.append((lvl, label, msg)),
             lambda a, b, txt: None,
             lambda aid, st: None,
-            lambda data: self.panels.update(data),
+            lambda data: (self.panels.update(data),
+                          self.panel_events.append(sum(len(v) for v in data.values()))),
         )
 
     def tearDown(self):
@@ -217,6 +233,8 @@ class TestEngine(unittest.TestCase):
             self.assertEqual(len(sess.data["灰箱"]), 1)
             self.assertEqual(len(sess.data["[Gmail]/Spam"]), 1)
             self.assertEqual(len(sess.data["INBOX"]), 1)  # white remains
+            # 每归类一封就即时刷新一次面板，数量逐级递增（1→2→3→4）
+            self.assertEqual(self.panel_events, [1, 2, 3, 4])
             # 二次扫描不重复处理
             self.engine.scan_account(self.acc)
             self.assertEqual(len(sess.moves), 3)
@@ -280,7 +298,6 @@ class TestIMAPCommands(unittest.TestCase):
     def test_engine_with_real_imap_session_commands(self):
         """用真实 IMAPSession 命令层跑通完整扫描路径，防止出现运行时未定义名/畸形命令。"""
         import shutil
-        from mail_guard import engine as engine_mod
         from mail_guard.imap_client import IMAPSession, encode_mutf7
 
         tmp = tempfile.mkdtemp(prefix="mg_real_session_")
@@ -318,7 +335,7 @@ class TestIMAPCommands(unittest.TestCase):
                     if cmd == "SEARCH":
                         return ("OK", [b"101"])
                     if cmd == "FETCH":
-                        return ("OK", [(b"1 (FLAGS () BODY[] {" + str(len(raw)).encode() + b"})", raw)])
+                        return fake_fetch_response({"101": raw}, args[0])
                     return ("OK", [b"done"])
 
                 def expunge(self):
@@ -348,7 +365,6 @@ class TestIMAPCommands(unittest.TestCase):
     def test_engine_panels_manual_delete_real_commands(self):
         """汇总读取、手动操作、一键清除均走真实 IMAPSession 命令层。"""
         import shutil
-        from mail_guard import engine as engine_mod
         from mail_guard.imap_client import IMAPSession, encode_mutf7
 
         tmp = tempfile.mkdtemp(prefix="mg_real_panels_")
@@ -397,8 +413,7 @@ class TestIMAPCommands(unittest.TestCase):
                     if cmd == "SEARCH":
                         return ("OK", [" ".join(mails.get(self.current, {})).encode()])
                     if cmd == "FETCH":
-                        raw = mails.get(self.current, {}).get(args[0])
-                        return ("OK", [(b"1 (FLAGS () BODY[] {" + str(len(raw)).encode() + b"})", raw)]) if raw else ("OK", [None])
+                        return fake_fetch_response(mails.get(self.current, {}), args[0])
                     return ("OK", [b"done"])
 
                 def expunge(self):
@@ -526,8 +541,7 @@ class TestIMAPCommands(unittest.TestCase):
                     if cmd == "SEARCH":
                         return ("OK", [" ".join(mails.get(self.current, {})).encode()])
                     if cmd == "FETCH":
-                        raw = mails.get(self.current, {}).get(args[0])
-                        return ("OK", [(b"1 (FLAGS () BODY[] {" + str(len(raw)).encode() + b"})", raw)]) if raw else ("OK", [None])
+                        return fake_fetch_response(mails.get(self.current, {}), args[0])
                     return ("OK", [b"done"])
 
                 def logout(self):

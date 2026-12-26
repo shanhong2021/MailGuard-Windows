@@ -110,6 +110,18 @@ class Engine:
                      "认证失败：已暂停该账号自动同步 10 分钟（避免频繁登录触发邮箱临时封锁），"
                      "可随时点【重连】立即重试；Yahoo 日本请确认使用 16 位应用密码（アプリパスワード）")
 
+    def _emit_live_item(self, account: dict, shade: int, panel: str, folder_name: str, mail) -> None:
+        """归类一封就立刻把这一封加入面板，让用户看到列表和数量实时增加。"""
+        if not self._last_panels:
+            self._last_panels = {p: [] for p in config.PANELS}
+        item = self._make_item(account, shade, panel, folder_name, mail)
+        bucket = self._last_panels[panel]
+        if any(existing.key == item.key for existing in bucket):
+            return
+        bucket.insert(0, item)
+        snapshot = {p: list(v) for p, v in self._last_panels.items()}
+        self.panels_ready(snapshot)
+
     def _folder_for_category(self, session: IMAPSession, category: str) -> tuple[str | None, str]:
         """返回 (IMAP 原始文件夹名, 显示名)。"""
         if category == config.CAT_CODE:
@@ -136,6 +148,8 @@ class Engine:
         label = self.account_label(account)
         settings = self._settings()
         rules = self.storage.get_rules()
+        shade = self.account_shades().get(account["id"], 0)
+        done = 0
         try:
             with self._session(account, settings) as session:
                 self.status(account["id"], "online")
@@ -160,6 +174,10 @@ class Engine:
                     category, reason = classify_inbox(mail, rules)
                     if category == config.CAT_WHITE:
                         self.storage.mark_uid_processed(account["id"], "INBOX", uid)
+                        self._emit_live_item(account, shade, config.PANEL_WHITE, "INBOX", mail)
+                        done += 1
+                        self.progress(done, max(1, len(candidates)),
+                                      f"正在同步 {label} … 已归类 {done}/{len(candidates)} 封")
                         self.log("info", label, f"留在收件箱（白箱）｜{mail.sender}｜{mail.subject}｜{reason}")
                         continue
                     dest_raw, dest_name = self._folder_for_category(session, category)
@@ -178,6 +196,15 @@ class Engine:
                         config.CAT_GREY: "灰箱",
                         config.CAT_BLACK: self._junk_display_name(session, dest_raw),
                     }[category]
+                    target_panel = {
+                        config.CAT_CODE: config.PANEL_CODE,
+                        config.CAT_GREY: config.PANEL_GREY,
+                        config.CAT_BLACK: config.PANEL_JUNK,
+                    }[category]
+                    self._emit_live_item(account, shade, target_panel, target_cn, mail)
+                    done += 1
+                    self.progress(done, max(1, len(candidates)),
+                                  f"正在同步 {label} … 已归类 {done}/{len(candidates)} 封")
                     self.log("info", label, f"自动归类 → {target_cn}｜{mail.sender}｜{mail.subject}｜{reason}")
         except _CooldownSkip:
             return
@@ -231,10 +258,8 @@ class Engine:
                         if session.select(display_name) < 1:
                             return
                         uids = session.search_uids("ALL")[-cap:]
-                        for uid in uids:
-                            mail = session.fetch_mail(uid)
-                            if mail is None:
-                                continue
+                        # 批量只取邮件头，避免逐封下载整封邮件（含附件）导致界面长时间空白
+                        for mail in session.fetch_headers_batch(uids):
                             if white_only and rules.get(mail.sender) != config.CAT_WHITE:
                                 continue
                             result[panel].append(self._make_item(account, shades[account["id"]], panel, display_name, mail))
@@ -255,6 +280,10 @@ class Engine:
             except Exception as exc:
                 self.status(account["id"], "offline")
                 self.log("error", label, f"读取邮件异常：{exc}")
+            # 每同步完一个账号就先刷新面板，用户不必等所有邮箱全部跑完
+            snapshot = {p: list(v) for p, v in result.items()}
+            self._last_panels = snapshot
+            self.panels_ready(snapshot)
 
         for panel in config.PANELS:
             result[panel].sort(key=lambda x: (x.date_str, int(x.uid) if x.uid.isdigit() else 0), reverse=True)
@@ -265,6 +294,8 @@ class Engine:
     def scan_all_and_load(self) -> None:
         accounts = self.enabled_accounts()
         total = max(1, len(accounts))
+        # 先把现有邮件快速铺到四个面板，再后台逐账号自动归类，避免界面长时间空着
+        self.load_panels()
         for idx, account in enumerate(accounts, start=1):
             self.progress(idx, total, f"正在同步 {self.account_label(account)} …")
             self.scan_account(account)

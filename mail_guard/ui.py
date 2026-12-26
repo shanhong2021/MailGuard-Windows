@@ -14,6 +14,7 @@ from tkinter import filedialog, messagebox, ttk
 
 from . import config
 from .engine import Engine
+from .imap_client import IMAPSession
 
 try:
     import qrcode
@@ -359,6 +360,8 @@ class App(tk.Tk):
         self._busy = False
         self._destroyed = False
         self._log_lines = 0
+        self._preview_cache: dict[str, str] = {}
+        self._preview_key: str | None = None
 
         def emit(kind, payload=None):
             if not self._destroyed:
@@ -842,6 +845,9 @@ class App(tk.Tk):
 
     def on_row_selected(self, item):
         fg, bg = chip_style(item.provider, item.shade)
+        self._preview_key = item.key
+        cached = self._preview_cache.get(item.key)
+        body = item.snippet or cached or ("（无正文内容）" if cached is not None else "（正在加载正文…）")
         self.preview.config(state="normal")
         self.preview.delete("1.0", "end")
         self.preview.insert("end", item.subject + "\n", "head")
@@ -849,12 +855,43 @@ class App(tk.Tk):
         self.preview.insert("end", f"发件人：{item.sender_name or item.sender} <{item.sender}>\n", "meta")
         self.preview.insert("end", f"时间：{item.date_str}    文件夹：{item.folder}\n", "meta")
         self.preview.insert("end", "─" * 46 + "\n", "meta")
-        self.preview.insert("end", item.snippet or "（无正文内容）", "body")
+        self._preview_body_index = self.preview.index("end")
+        self.preview.insert("end", body, "body")
         self.preview.tag_configure("head", font=("Microsoft YaHei UI", 12, "bold"), foreground="#111827")
         self.preview.tag_configure("meta", font=("Microsoft YaHei UI", 9), foreground=fg)
         self.preview.tag_configure("body", font=FONT, foreground=TEXT)
         self.preview.config(state="disabled")
         self._refresh_buttons()
+        if cached is None:
+            threading.Thread(target=self._fetch_preview_body, args=(item,), daemon=True).start()
+
+    def _fetch_preview_body(self, item):
+        """点击邮件时才按需下载全文正文，不影响面板列表加载速度。"""
+        try:
+            account = self.storage.get_account(item.account_id)
+            if not account:
+                return
+            acc = self.engine._account_for_imap(account)
+            with IMAPSession(acc, self.storage.get_settings()) as session:
+                session.select(item.folder)
+                mail = session.fetch_mail(str(item.uid))
+            body = (mail.body_text or mail.snippet or "（无正文内容）") if mail else "（无正文内容）"
+        except Exception as exc:
+            body = f"（正文加载失败：{exc}）"
+        self._preview_cache[item.key] = body
+        if not self._destroyed:
+            try:
+                self.after(0, lambda: self._apply_preview_body(item.key, body))
+            except Exception:
+                pass
+
+    def _apply_preview_body(self, key: str, body: str):
+        if self._destroyed or self._preview_key != key:
+            return
+        self.preview.config(state="normal")
+        self.preview.delete(getattr(self, "_preview_body_index", "1.0"), "end")
+        self.preview.insert("end", body, "body")
+        self.preview.config(state="disabled")
 
     def on_manual_action(self, category):
         items = self._visible_items()

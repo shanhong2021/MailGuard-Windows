@@ -439,6 +439,40 @@ class IMAPSession:
         text = b" ".join(d for d in (data or []) if isinstance(d, bytes)).decode("ascii", errors="ignore")
         return [x for x in text.split() if x.isdigit()]
 
+    def fetch_headers_batch(self, uids: list[str], batch_size: int = 80) -> list[MailInfo]:
+        """批量只取邮件头，供面板列表高速加载（不下载正文和附件）。"""
+        result: list[MailInfo] = []
+        query = "(BODY.PEEK[HEADER.FIELDS (FROM SUBJECT DATE)] FLAGS)"
+        for start in range(0, len(uids), batch_size):
+            chunk = uids[start:start + batch_size]
+            status, data = self._cmd(self.conn.uid, "FETCH", ",".join(chunk), query)
+            if status != "OK" or not data:
+                continue
+            grouped: dict[str, dict] = {}
+            current_uid: str | None = None
+            for item in data:
+                if not isinstance(item, tuple) or len(item) < 2:
+                    continue
+                meta = item[0] if isinstance(item[0], bytes) else b""
+                payload = item[1] if isinstance(item[1], bytes) else b""
+                m = re.match(rb"^\s*(\d+)\s+\(UID\s+(\d+)", meta)
+                if m:
+                    current_uid = m.group(2).decode("ascii")
+                if current_uid is None:
+                    continue
+                entry = grouped.setdefault(current_uid, {"head": b"", "flags": ""})
+                if b"HEADER.FIELDS" in meta or len(payload) > len(entry["head"]):
+                    entry["head"] = payload
+                if not entry["flags"]:
+                    fm = re.search(rb"FLAGS\s*\(([^)]*)\)", meta)
+                    if fm:
+                        entry["flags"] = fm.group(1).decode("ascii", errors="ignore")
+            for uid in chunk:
+                entry = grouped.get(uid)
+                if entry and entry["head"]:
+                    result.append(parse_message(entry["head"], uid, entry["flags"]))
+        return result
+
     def fetch_mail(self, uid: str) -> MailInfo | None:
         status, data = self._cmd(self.conn.uid, "FETCH", uid, "(BODY.PEEK[] FLAGS)")
         if status != "OK" or not data:

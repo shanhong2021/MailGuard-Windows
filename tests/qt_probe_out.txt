@@ -1,7 +1,0 @@
-PY=D:\Python313\python.exe
-QT_QPA_PLATFORM=None
-QT_QPA_PLATFORM_PLUGIN_PATH=None
-QT_VERSION=5.15.2
-PluginsPath=D:/Python313/Lib/site-packages/PyQt5/Qt5/plugins
-QTWIDGETS_IMPORTED
-APP_OK=windows

@@ -171,6 +171,8 @@ class MailListView(tk.Canvas):
         self.items: list = []
         self.selected = -1
         self.checked: set[int] = set()
+        # 范围勾选锚点：Shift+点击时从该行到点击行连续勾选/取消
+        self._anchor: int | None = None
         self.empty_hint = "暂无邮件"
         self.on_select = on_select
         self.on_toggle_check = on_toggle_check
@@ -204,10 +206,12 @@ class MailListView(tk.Canvas):
 
     def set_items(self, items: list, keep_state: bool = False):
         old_items, old_selected, old_checked = self.items, self.selected, self.checked
+        old_anchor = self._anchor
         scroll = self.yview()[0] if keep_state else 0.0
         self.items = items
         self.selected = -1
         self.checked = set()
+        self._anchor = None
         if keep_state:
             keys = {it.key: i for i, it in enumerate(items)}
             identities: dict[tuple, list[int]] = {}
@@ -226,6 +230,9 @@ class MailListView(tk.Canvas):
 
             if 0 <= old_selected < len(old_items):
                 self.selected = locate(old_items[old_selected], old_selected)
+            if old_anchor is not None and 0 <= old_anchor < len(old_items):
+                idx = locate(old_items[old_anchor], old_anchor)
+                self._anchor = idx if idx >= 0 else None
             self.checked = {idx for i in old_checked if 0 <= i < len(old_items)
                             for idx in [locate(old_items[i], i)] if idx >= 0}
         self.yview_moveto(scroll)
@@ -233,6 +240,7 @@ class MailListView(tk.Canvas):
 
     def toggle_all(self, checked: bool):
         self.checked = set(range(len(self.items))) if checked else set()
+        self._anchor = None
         self.redraw()
 
     def checked_indices(self) -> list[int]:
@@ -246,17 +254,41 @@ class MailListView(tk.Canvas):
         if row < 0 or row >= len(self.items):
             return
         bounds = self._col_bounds()
-        if bounds[0][0] <= event.x <= bounds[0][1]:
+        in_checkbox = bounds[0][0] <= event.x <= bounds[0][1]
+        shift = bool(getattr(event, "state", 0) & 0x0001)
+        self.apply_click(row, in_checkbox, shift)
+
+    def apply_click(self, row: int, in_checkbox: bool, shift: bool = False):
+        """处理行点击：复选框列切换勾选；Shift+点击从上次点击行到当前行连续勾选/取消；
+        点击行本身则选中并预览。单独成函数便于测试。"""
+        if not (0 <= row < len(self.items)):
+            return
+        changed = False
+        if shift and self._anchor is not None and 0 <= self._anchor < len(self.items):
+            lo, hi = sorted((self._anchor, row))
+            # 以点击行当前状态为目标：未勾选→整段勾选，已勾选→整段取消
             if row in self.checked:
-                self.checked.remove(row)
+                for i in range(lo, hi + 1):
+                    self.checked.discard(i)
+            else:
+                self.checked.update(range(lo, hi + 1))
+            changed = True
+        elif in_checkbox:
+            if row in self.checked:
+                self.checked.discard(row)
             else:
                 self.checked.add(row)
-            if self.on_toggle_check:
-                self.on_toggle_check()
+            self._anchor = row
+            changed = True
         else:
+            # 选中某行时也记住它，之后按住 Shift 点其它行即可连续勾选
+            self._anchor = row
+        if not in_checkbox:
             self.selected = row
             if self.on_select:
                 self.on_select(self.items[row])
+        if changed and self.on_toggle_check:
+            self.on_toggle_check()
         self.redraw()
 
     def _scroll_cmd(self, *args):
@@ -528,6 +560,8 @@ class App(tk.Tk):
         self._schedule_scan()
         self._sync_android_release()
         self.bind("<Delete>", self._on_delete_key)
+        self.bind("<Control-a>", self._on_select_all_key)
+        self.bind("<Control-A>", self._on_select_all_key)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def _on_delete_key(self, _=None):
@@ -635,7 +669,7 @@ class App(tk.Tk):
             self.nav_buttons[panel] = b
         tip = tk.Label(
             nav,
-            text="规则说明\n• 自动仅识别验证码\n• 其余新邮件自动进灰箱\n• 勾选后可删除选中邮件\n• 删除需二次确认，不整箱清空\n• 同发件人加入分类会一并归拢",
+            text="规则说明\n• 自动仅识别验证码\n• 其余新邮件自动进灰箱\n• Shift+点击可连续勾选\n• Ctrl+A 全选当前面板\n• 勾选后可删除选中邮件\n• 删除需二次确认，不整箱清空\n• 同发件人加入分类会一并归拢",
             bg="#F8FAFD", fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left", anchor="w",
         )
         tip.pack(fill="x", padx=12, pady=(18, 12), ipadx=8, ipady=10)
@@ -1005,6 +1039,7 @@ class App(tk.Tk):
         if not keep_selection:
             self.var_select_all.set(False)
         self._refresh_buttons()
+        self._on_check_changed()
 
     def _refresh_buttons(self):
         has_sel = self.mail_list.selected >= 0
@@ -1014,11 +1049,25 @@ class App(tk.Tk):
             b.set_enabled(has_sel)
 
     def _on_check_changed(self):
+        items = self.mail_list.items
+        self.var_select_all.set(bool(items) and len(self.mail_list.checked) >= len(items))
         self.btn_clear.set_enabled(self._can_clear() and len(self.mail_list.checked_indices()) > 0)
 
     def on_select_all(self):
         self.mail_list.toggle_all(self.var_select_all.get())
         self._on_check_changed()
+
+    def _on_select_all_key(self, _event=None):
+        """Ctrl+A 全选当前面板；焦点在输入框/文本框时不拦截，保留文本全选。"""
+        focus = self.focus_get()
+        if isinstance(focus, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox)):
+            return None
+        if self._destroyed:
+            return "break"
+        self.var_select_all.set(True)
+        self.on_select_all()
+        self.status_label.config(text=f"已全选当前面板 {len(self.mail_list.items)} 封邮件")
+        return "break"
 
     def on_row_selected(self, item):
         fg, bg = chip_style(item.provider, item.shade)

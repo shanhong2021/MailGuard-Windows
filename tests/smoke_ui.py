@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 import tempfile
+import tkinter as tk
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -87,6 +88,40 @@ def main():
         assert app._panels_job is not None, "面板推送未合并"
         app._apply_pending_panels()
         assert len(app.mail_list.items) == 600
+
+        # Shift+点击范围勾选 / Ctrl+A 全选（上一封点击为锚点，再 Shift 点击连续勾选或取消）
+        app.current_items[config.PANEL_GREY] = [
+            fake_item(config.PANEL_GREY, uid=str(i)) for i in range(1, 6)
+        ]
+        app.switch_panel(config.PANEL_GREY)
+        app.update()
+        ml = app.mail_list
+        ml.apply_click(0, True)
+        assert ml.checked == {0} and ml._anchor == 0, "单击复选框未记住锚点"
+        ml.apply_click(4, True, shift=True)
+        assert ml.checked == {0, 1, 2, 3, 4}, f"Shift 点击未连续勾选：{ml.checked}"
+        assert app.var_select_all.get() and app.btn_clear._enabled, "全选后全选框/删除按钮未联动"
+        ml.apply_click(2, True, shift=True)
+        assert ml.checked == {3, 4}, f"已勾选行 Shift 点击应整段取消：{ml.checked}"
+        assert not app.var_select_all.get(), "部分勾选时全选框未取消"
+        # 点击行本身选中后，Shift 点击其它行也能连续勾选（无需点复选框列）
+        ml.apply_click(1, False)
+        assert ml.selected == 1 and ml._anchor == 1
+        ml.apply_click(0, False, shift=True)
+        assert ml.checked == {0, 1, 3, 4} and ml.selected == 0, (ml.checked, ml.selected)
+        # 全选框取消 → 清空；Ctrl+A → 全选当前面板
+        app.var_select_all.set(False)
+        app.on_select_all()
+        assert ml.checked == set()
+        assert app._on_select_all_key() == "break"
+        assert len(ml.checked) == 5 and app.btn_clear._enabled, "Ctrl+A 未全选"
+        # 焦点在输入框时 Ctrl+A 不拦截，保留文本框自身的全选
+        ent = tk.Entry(app)
+        ent.pack()
+        ent.focus_set()
+        app.update()
+        assert app._on_select_all_key() is None, "输入框内的 Ctrl+A 被劫持"
+        ent.destroy()
         app.withdraw()
 
         # 账号管理弹窗：删除按钮必须在可视区域内且能真正删除账号

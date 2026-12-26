@@ -9,8 +9,8 @@ APP_NAME = "邮件四分类管家"
 APP_VERSION = "1.0.0"
 
 # 安卓版与 Windows 版分开发布；Windows 端展示该地址的下载二维码
-ANDROID_DOWNLOAD_URL = "https://github.com/shanhong2025/MailGuard-Android/releases/latest/download/MailGuard-Android.apk"
-ANDROID_RELEASE_API = "https://api.github.com/repos/shanhong2025/MailGuard-Android/releases/latest"
+ANDROID_DOWNLOAD_URL = "https://github.com/shanhong2021/MailGuard-Android/releases/latest/download/MailGuard-Android.apk"
+ANDROID_RELEASE_API = "https://api.github.com/repos/shanhong2021/MailGuard-Android/releases/latest"
 ANDROID_APK_ASSET = "MailGuard-Android.apk"
 
 # 自定义 IMAP 文件夹（每个账号首次连接自动创建）

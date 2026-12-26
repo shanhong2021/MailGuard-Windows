@@ -19,12 +19,17 @@ def main():
         app = App(storage)
         app.withdraw()
         app.update()
+        # 主窗口必须留出任务栏边距，且关键按钮在窗口可视范围内
+        assert app.winfo_rooty() + app.winfo_height() <= app.winfo_screenheight() - 30, "主窗口超出屏幕底部"
         for panel, cats in PANEL_BUTTONS.items():
             app.switch_panel(panel)
             app.update()
             visible = {c for c, b in app.action_buttons.items() if b.winfo_manager()}
             assert visible == set(cats), f"{panel}: {visible} != {set(cats)}"
             assert bool(app.btn_clear.winfo_manager()) == (panel in (config.PANEL_CODE, config.PANEL_GREY))
+            if app.btn_clear.winfo_manager():
+                assert app.btn_clear.winfo_rootx() + app.btn_clear.winfo_width() < app.winfo_rootx() + app.winfo_width()
+                assert app.btn_clear.winfo_rooty() + app.btn_clear.winfo_height() < app.winfo_rooty() + app.winfo_height()
         app.append_log("error", "[QQ-账号1]", "网络异常测试")
         assert "网络异常测试" in app.log_text.get("1.0", "end")
 

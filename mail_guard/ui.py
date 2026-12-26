@@ -329,10 +329,13 @@ class App(tk.Tk):
         self.storage = storage
         self.title(f"{config.APP_NAME}  v{config.APP_VERSION}")
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        w = min(1240, max(920, int(sw * 0.94)))
-        h = min(800, max(580, int(sh * 0.92)))
-        self.geometry(f"{w}x{h}")
-        self.minsize(min(900, w), min(540, h))
+        # 高 DPI（如 250% 缩放）下逻辑屏幕较小，留出任务栏与窗口边框余量，避免按钮被挤出屏幕
+        w = min(1180, max(900, int(sw * 0.88)))
+        h = min(660, max(520, int(sh * 0.78)))
+        x = max(8, (sw - w) // 2)
+        y = max(8, int((sh - h) * 0.35))
+        self.geometry(f"{w}x{h}+{x}+{y}")
+        self.minsize(min(900, w), min(520, h))
         self.configure(bg=BG)
         try:
             path = icon_file()
@@ -376,7 +379,15 @@ class App(tk.Tk):
         self.worker.start()
         self._schedule_scan()
         self._sync_android_release()
+        self.bind("<Delete>", self._on_delete_key)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def _on_delete_key(self, _=None):
+        focus = self.focus_get()
+        if isinstance(focus, (tk.Text, tk.Entry, ttk.Entry)):
+            return
+        if not self._busy and self.btn_clear.winfo_manager():
+            self.on_delete_selected()
 
     def _sync_android_release(self):
         """后台静默同步安卓最新版本；手机端发新版后电脑版二维码自动跟随更新。"""
@@ -493,14 +504,19 @@ class App(tk.Tk):
                               fg=fg, bg=bg, hover="#E2E8F0", border=fg, bold=True, font_size=9)
             b.pack(side="left", padx=4)
             self.action_buttons[cat] = b
+        # 全选 + 清除按钮紧跟分类按钮放在左侧，绝不会被右侧边缘或任务栏挤出视野
+        sep = tk.Frame(toolbar, bg=BORDER, width=1, height=24)
+        sep.pack(side="left", padx=(12, 6))
         self.var_select_all = tk.BooleanVar(value=False)
         self.chk_all = tk.Checkbutton(toolbar, text="全选", variable=self.var_select_all,
                                       command=self.on_select_all, bg=CARD, fg=TEXT, font=FONT,
                                       activebackground=CARD, bd=0)
-        self.chk_all.pack(side="right", padx=(8, 4))
+        self.chk_all.pack(side="left", padx=(2, 4))
         self.btn_clear = RoundedButton(toolbar, "一键清除选中邮件", self.on_delete_selected, width=152, height=32,
                                        fg="white", bg="#DC2626", hover="#B91C1C", border="#DC2626", bold=True, font_size=9)
-        self.btn_clear.pack(side="right", padx=(4, 16))
+        self.btn_clear.pack(side="left", padx=(4, 8))
+        tk.Label(toolbar, text="（Delete 键）", bg=CARD, fg="#94A3B8",
+                 font=("Microsoft YaHei UI", 8)).pack(side="left")
 
         # 邮件列表
         self.mail_list = MailListView(right, on_select=self.on_row_selected,
@@ -671,7 +687,7 @@ class App(tk.Tk):
             else:
                 b.pack_forget()
         if panel in (config.PANEL_CODE, config.PANEL_GREY):
-            self.btn_clear.pack(side="right", padx=(4, 16))
+            self.btn_clear.pack(side="left", padx=(4, 8))
         else:
             self.btn_clear.pack_forget()
         self._render_table()

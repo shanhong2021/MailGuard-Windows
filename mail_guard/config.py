@@ -108,7 +108,7 @@ GENERIC_JUNK_CANDIDATES = (
 
 # 默认容错参数
 DEFAULT_SETTINGS = {
-    "scan_interval_sec": 60,
+    "scan_interval_sec": 120,
     "network_timeout": 12,
     "max_retries": 2,
     "max_fetch_per_folder": 300,

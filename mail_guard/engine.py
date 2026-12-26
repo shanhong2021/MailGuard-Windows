@@ -2,6 +2,8 @@
 """业务引擎：多账号并行扫描、面板加载、手动分类、批量清除。"""
 from __future__ import annotations
 
+import contextlib
+import time
 from dataclasses import dataclass, asdict
 from typing import Callable
 
@@ -31,6 +33,10 @@ class MailItem:
         return asdict(self)
 
 
+class _CooldownSkip(Exception):
+    """认证失败冷却期内跳过自动登录，避免触发邮箱临时封锁。"""
+
+
 class Engine:
     def __init__(
         self,
@@ -46,6 +52,7 @@ class Engine:
         self.status = emit_status
         self.panels_ready = emit_panels
         self._last_panels: dict[str, list[MailItem]] = {}
+        self._auth_cooldown: dict[str, float] = {}
 
     # ---------- 账号展示信息 ----------
     def enabled_accounts(self) -> list[dict]:
@@ -70,6 +77,38 @@ class Engine:
 
     def _settings(self) -> dict:
         return self.storage.get_settings()
+
+    def _account_for_imap(self, account: dict) -> dict:
+        cached = self._settings().get("imap_login_user:" + account["id"])
+        if cached:
+            account = dict(account)
+            account["_cached_login_user"] = cached
+        return account
+
+    def _remember_login(self, account: dict, session) -> None:
+        try:
+            used = session.account.get("_login_user_used")
+        except Exception:
+            used = None
+        if used:
+            self.storage.set_setting("imap_login_user:" + account["id"], used)
+
+    @contextlib.contextmanager
+    def _session(self, account: dict, settings: dict, respect_cooldown: bool = True):
+        acc_id = account["id"]
+        if respect_cooldown and time.time() < self._auth_cooldown.get(acc_id, 0):
+            raise _CooldownSkip()
+        acc = self._account_for_imap(account)
+        with IMAPSession(acc, settings) as session:
+            self._remember_login(acc, session)
+            yield session
+
+    def _handle_auth_failure(self, account_id: str, label: str, exc: Exception) -> None:
+        if "校验失败" in str(exc) or "AUTHENTICATIONFAILED" in str(exc).upper():
+            self._auth_cooldown[account_id] = time.time() + 600
+            self.log("warn", label,
+                     "认证失败：已暂停该账号自动同步 10 分钟（避免频繁登录触发邮箱临时封锁），"
+                     "可随时点【重连】立即重试；Yahoo 日本请确认使用 16 位应用密码（アプリパスワード）")
 
     def _folder_for_category(self, session: IMAPSession, category: str) -> tuple[str | None, str]:
         """返回 (IMAP 原始文件夹名, 显示名)。"""
@@ -98,7 +137,7 @@ class Engine:
         settings = self._settings()
         rules = self.storage.get_rules()
         try:
-            with IMAPSession(account, settings) as session:
+            with self._session(account, settings) as session:
                 self.status(account["id"], "online")
                 session.ensure_folder(config.FOLDER_CODE)
                 session.ensure_folder(config.FOLDER_GREY)
@@ -140,9 +179,12 @@ class Engine:
                         config.CAT_BLACK: self._junk_display_name(session, dest_raw),
                     }[category]
                     self.log("info", label, f"自动归类 → {target_cn}｜{mail.sender}｜{mail.subject}｜{reason}")
+        except _CooldownSkip:
+            return
         except NetworkError as exc:
             self.status(account["id"], "offline")
             self.log("error", label, f"同步失败（不移动邮件、不修改名单）：{exc}")
+            self._handle_auth_failure(account["id"], label, exc)
         except Exception as exc:
             self.status(account["id"], "offline")
             self.log("error", label, f"处理异常（不移动邮件、不修改名单）：{exc}")
@@ -177,7 +219,7 @@ class Engine:
             label = self.account_label(account)
             self.progress(idx, len(accounts), f"正在同步 {label} …")
             try:
-                with IMAPSession(account, settings) as session:
+                with self._session(account, settings) as session:
                     self.status(account["id"], "online")
                     code_raw = session.ensure_folder(config.FOLDER_CODE)
                     grey_raw = session.ensure_folder(config.FOLDER_GREY)
@@ -204,9 +246,12 @@ class Engine:
                         junk_name = next((k for k, v in session.folders.items() if v == junk_raw), None)
                         if junk_name:
                             fetch_folder(junk_name, junk_raw, config.PANEL_JUNK)
+            except _CooldownSkip:
+                continue
             except NetworkError as exc:
                 self.status(account["id"], "offline")
                 self.log("error", label, f"读取邮件失败：{exc}")
+                self._handle_auth_failure(account["id"], label, exc)
             except Exception as exc:
                 self.status(account["id"], "offline")
                 self.log("error", label, f"读取邮件异常：{exc}")
@@ -231,6 +276,7 @@ class Engine:
         if not account:
             return
         label = self.account_label(account)
+        self._auth_cooldown.pop(account_id, None)
         self.progress(1, 1, f"正在重连 {label} …")
         self.scan_account(account)
         self.load_panels()
@@ -273,7 +319,7 @@ class Engine:
                 if not acc or not acc.get("enabled", True):
                     continue
                 acc_label = self.account_label(acc)
-                with IMAPSession(acc, settings) as session:
+                with self._session(acc, settings, respect_cooldown=False) as session:
                     self.status(acc_id, "online")
                     dest_raw, dest_name = self._folder_for_category(session, target_category)
                     if not dest_raw:
@@ -316,7 +362,7 @@ class Engine:
         )
         return True
 
-    # ---------- 一键清除（码箱/白箱/灰箱，垃圾箱除外） ----------
+    # ---------- 删除选中邮件（四面板均可，需勾选并二次确认） ----------
     def delete_selected(self, items: list[dict]) -> int:
         if not items:
             return 0
@@ -333,7 +379,7 @@ class Engine:
                 continue
             label = labels[account_id]
             try:
-                with IMAPSession(account, settings) as session:
+                with self._session(account, settings, respect_cooldown=False) as session:
                     self.status(account_id, "online")
                     session.select(folder)
                     for uid in uids:

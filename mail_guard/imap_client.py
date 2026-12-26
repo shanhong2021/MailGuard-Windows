@@ -22,6 +22,10 @@ class NetworkError(Exception):
     """网络/服务器异常，禁止移动邮件或修改本地名单。"""
 
 
+class AuthError(NetworkError):
+    """账号/授权码认证失败：不做反复重试，避免触发邮箱临时登录限制。"""
+
+
 NETWORK_EXCEPTIONS = (
     imaplib.IMAP4.error,
     OSError,
@@ -270,6 +274,8 @@ def retry_call(fn, attempts: int = 3, base_delay: float = 0.8):
     for i in range(max(1, attempts)):
         try:
             return fn()
+        except AuthError:
+            raise
         except NETWORK_EXCEPTIONS as exc:
             last_exc = exc
             if i < attempts - 1:
@@ -305,32 +311,46 @@ class IMAPSession:
                 conn = imaplib.IMAP4_SSL(host, port, timeout=self.timeout)
             else:
                 conn = imaplib.IMAP4(host, port, timeout=self.timeout)
-            try:
-                conn.login(username, auth_code)
-            except imaplib.IMAP4.error as first_err:
-                # Yahoo! JAPAN 部分账号要求仅用 ID（@ 前半段）登录，失败时自动回退一次
-                if self.account.get("provider") == "YahooJP" and "@" in username:
-                    try:
-                        conn.login(username.split("@", 1)[0], auth_code)
-                    except Exception:
-                        try:
-                            conn.logout()
-                        except Exception:
-                            pass
-                        raise first_err
-                else:
+            # 优先使用上次登录成功的用户名，避免 Yahoo! JAPAN 每次都先失败一次再回退 ID
+            candidates: list[str] = []
+            cached = self.account.get("_cached_login_user")
+            if cached and cached != username:
+                candidates.append(cached)
+            candidates.append(username)
+            if self.account.get("provider") == "YahooJP" and "@" in username:
+                short = username.split("@", 1)[0]
+                if short not in candidates:
+                    candidates.append(short)
+            first_auth_err = None
+            for candidate in candidates:
+                try:
+                    conn.login(candidate, auth_code)
+                except imaplib.IMAP4.error as err:
+                    upper = str(err).upper()
+                    if any(k in upper for k in ("AUTHENTICATIONFAILED", "INCORRECT USERNAME",
+                                                "INVALID CREDENTIAL", "LOGIN FAILED", "INVALID LOGIN")):
+                        if first_auth_err is None:
+                            first_auth_err = err
+                        continue
                     try:
                         conn.logout()
                     except Exception:
                         pass
                     raise
-            except Exception:
-                try:
-                    conn.logout()
                 except Exception:
-                    pass
-                raise
-            return conn
+                    try:
+                        conn.logout()
+                    except Exception:
+                        pass
+                    raise
+                else:
+                    self.account["_login_user_used"] = candidate
+                    return conn
+            try:
+                conn.logout()
+            except Exception:
+                pass
+            raise AuthError(f"账号或授权码校验失败：{first_auth_err}")
 
         self.conn = retry_call(_open, self.max_retries)
         # QQ 邮箱 IMAP 需要客户端 ID，否则可能返回 Unsafe Login

@@ -554,5 +554,51 @@ class TestIMAPCommands(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+    def test_yahoo_login_cache_and_auth_no_retry(self):
+        """成功后记住登录名，避免每次先错一次；认证失败不反复重试触发限流。"""
+        import imaplib
+        from mail_guard.imap_client import AuthError, IMAPSession
+
+        attempts = []
+        fail_all = [False]
+
+        class FakeConn:
+            def login(self, user, pwd):
+                attempts.append(user)
+                if fail_all[0] or user != "lili":
+                    raise imaplib.IMAP4.error("AUTHENTICATIONFAILED")
+
+            def list(self):
+                return ("OK", [b'(\\HasNoChildren) "/" "INBOX"'])
+
+            def id(self, *a, **k):
+                return ("OK", [b"NIL"])
+
+            def logout(self):
+                pass
+
+        orig = imaplib.IMAP4_SSL
+        imaplib.IMAP4_SSL = lambda *a, **k: FakeConn()
+        try:
+            acc = {"provider": "YahooJP", "host": "imap.mail.yahoo.co.jp", "port": 993,
+                   "use_ssl": True, "username": "lili@yahoo.co.jp", "auth_code": "app"}
+            s = IMAPSession(acc, {"max_retries": 2})
+            s.connect()
+            self.assertEqual(acc["_login_user_used"], "lili")
+
+            attempts.clear()
+            cached = dict(acc, _cached_login_user="lili")
+            IMAPSession(cached, {"max_retries": 2}).connect()
+            self.assertEqual(attempts, ["lili"])
+
+            attempts.clear()
+            fail_all[0] = True
+            with self.assertRaises(AuthError):
+                IMAPSession(acc, {"max_retries": 2}).connect()
+            self.assertEqual(attempts, ["lili@yahoo.co.jp", "lili"])
+        finally:
+            imaplib.IMAP4_SSL = orig
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

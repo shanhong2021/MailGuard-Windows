@@ -30,8 +30,8 @@ PANEL_BUTTONS = {
     config.PANEL_JUNK: (config.CAT_WHITE, config.CAT_GREY, config.CAT_CODE),
 }
 
-# 码箱 / 白箱 / 灰箱均支持勾选后一键永久清除；垃圾箱禁止一键清空
-CLEARABLE_PANELS = (config.PANEL_CODE, config.PANEL_WHITE, config.PANEL_GREY)
+# 四个面板均支持勾选后删除选中邮件（必须勾选 + 二次确认，不提供整箱无差别清空）
+CLEARABLE_PANELS = tuple(config.PANELS)
 
 CAT_STYLE = {
     config.CAT_CODE: ("#4F46E5", "#EEF2FF"),
@@ -393,7 +393,8 @@ class App(tk.Tk):
             self.on_delete_selected()
 
     def _can_clear(self) -> bool:
-        return not self._busy and self.current_panel in CLEARABLE_PANELS
+        # 后台同步期间也允许勾选删除：Worker 为单线程队列，会等当前同步完成后串行执行，不会冲突
+        return self.current_panel in CLEARABLE_PANELS
 
     def _sync_android_release(self):
         """后台静默同步安卓最新版本；手机端发新版后电脑版二维码自动跟随更新。"""
@@ -484,7 +485,7 @@ class App(tk.Tk):
             self.nav_buttons[panel] = b
         tip = tk.Label(
             nav,
-            text="规则说明\n• 自动仅识别验证码\n• 其余新邮件自动进灰箱\n• 勾选后可一键清除（Delete 键）\n• 一键清除需二次确认\n• 垃圾箱不支持一键清空",
+            text="规则说明\n• 自动仅识别验证码\n• 其余新邮件自动进灰箱\n• 勾选后可删除选中邮件\n• 删除需二次确认，不整箱清空\n• 同发件人加入分类会一并归拢",
             bg="#F8FAFD", fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left", anchor="w",
         )
         tip.pack(fill="x", padx=12, pady=(20, 12), ipadx=8, ipady=8)
@@ -518,10 +519,10 @@ class App(tk.Tk):
                                       command=self.on_select_all, bg=CARD, fg=TEXT, font=FONT,
                                       activebackground=CARD, bd=0)
         self.chk_all.pack(side="left", padx=(2, 4))
-        self.btn_clear = RoundedButton(toolbar, "一键清除选中邮件", self.on_delete_selected, width=152, height=32,
+        self.btn_clear = RoundedButton(toolbar, "删除选中邮件", self.on_delete_selected, width=132, height=32,
                                        fg="white", bg="#DC2626", hover="#B91C1C", border="#DC2626", bold=True, font_size=9)
         self.btn_clear.pack(side="left", padx=(4, 8))
-        self.clear_hint = tk.Label(toolbar, text="（Delete 键）", bg=CARD, fg="#94A3B8",
+        self.clear_hint = tk.Label(toolbar, text="", bg=CARD, fg="#94A3B8",
                                    font=("Microsoft YaHei UI", 8))
         self.clear_hint.pack(side="left")
 
@@ -692,8 +693,7 @@ class App(tk.Tk):
                 b.pack(side="left", padx=4)
             else:
                 b.pack_forget()
-        # 删除按钮位置固定，切到任意面板都不会“消失”；垃圾箱仅置灰禁用
-        self.clear_hint.config(text="（Delete 键）" if panel in CLEARABLE_PANELS else "（垃圾箱不支持一键清空）")
+        # 删除按钮位置固定，切到任意面板都不会“消失”
         self._render_table()
 
     def on_panels(self, data):
@@ -784,8 +784,13 @@ class App(tk.Tk):
             default="no",
         ):
             return
+        if self._busy:
+            self.append_log("info", "系统", f"正在同步中，已排队删除 {len(chosen)} 封邮件，同步结束后自动执行")
         self.worker.submit(("delete", [it.to_dict() for it in chosen]))
         self.var_select_all.set(False)
+        self.mail_list.checked.clear()
+        self.mail_list.redraw()
+        self._refresh_buttons()
 
     def _schedule_scan(self):
         interval = max(15, int(self.storage.get_settings().get("scan_interval_sec", 60)))

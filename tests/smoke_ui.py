@@ -33,7 +33,7 @@ def main():
             app.update()
             visible = {c for c, b in app.action_buttons.items() if b.winfo_manager()}
             assert visible == set(cats), f"{panel}: {visible} != {set(cats)}"
-            # 删除按钮在所有面板保持可见且位置固定；垃圾箱仅禁用，不允许一键清空
+            # 删除按钮在所有面板保持可见；勾选后（含垃圾箱、含后台同步中）都可用
             assert bool(app.btn_clear.winfo_manager()), f"{panel}: 删除按钮不可见"
             assert app.btn_clear.winfo_rootx() + app.btn_clear.winfo_width() < app.winfo_rootx() + app.winfo_width()
             assert app.btn_clear.winfo_rooty() + app.btn_clear.winfo_height() < app.winfo_rooty() + app.winfo_height()
@@ -41,8 +41,11 @@ def main():
             app._render_table()
             app.var_select_all.set(True)
             app.on_select_all()
-            assert app.btn_clear._enabled == (panel in (config.PANEL_CODE, config.PANEL_WHITE, config.PANEL_GREY)), \
-                f"{panel}: 全选后删除按钮状态不正确"
+            assert app.btn_clear._enabled, f"{panel}: 全选后删除按钮未启用"
+            # 后台同步期间也不应把已勾选的删除按钮变灰（任务在 Worker 队列中串行执行）
+            app.on_busy(True)
+            assert app.btn_clear._enabled, f"{panel}: 同步中删除按钮被误禁用"
+            app.on_busy(False)
         app.append_log("error", "[QQ-账号1]", "网络异常测试")
         assert "网络异常测试" in app.log_text.get("1.0", "end")
 

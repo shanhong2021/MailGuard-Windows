@@ -6,6 +6,7 @@ import os
 import shutil
 import sys
 import tempfile
+import time
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -836,6 +837,99 @@ class TestIMAPCommands(unittest.TestCase):
         m2 = parse_message(raw_long, "2")
         self.assertEqual(len(m2.body_text), len(long_line))
         self.assertEqual(len(m2.snippet), 400)
+
+
+class TestAuthBackoff(unittest.TestCase):
+    """认证失败指数退避：避免每 10 分钟自动重试把邮箱的临时锁定越锁越久。"""
+
+    def setUp(self):
+        from mail_guard import engine as engine_mod
+        from mail_guard.imap_client import AuthError
+
+        self.mod = engine_mod
+        self.AuthError = AuthError
+        self.orig = engine_mod.IMAPSession
+        self.tmp = tempfile.mkdtemp(prefix="mailguard_backoff_")
+        self.s = Storage(self.tmp)
+        self.acc = self.s.add_account({"provider": "YahooJP", "username": "lili@yahoo.co.jp",
+                                       "auth_code": "secret-pw", "enabled": True})
+        self.attempts = []
+        self.logs = []
+        outer = self
+
+        class FailingSession:
+            def __init__(self, account, settings):
+                outer.attempts.append(account)
+
+            def __enter__(self):
+                raise outer.AuthError("账号或授权码校验失败：[AUTHENTICATIONFAILED] Incorrect username or password.")
+
+            def __exit__(self, *a):
+                return False
+
+        engine_mod.IMAPSession = FailingSession
+        self.engine = self._make_engine()
+
+    def _make_engine(self):
+        return self.mod.Engine(
+            self.s,
+            lambda lvl, label, msg: self.logs.append((lvl, label, msg)),
+            lambda *a: None, lambda *a: None, lambda *a: None,
+        )
+
+    def tearDown(self):
+        self.mod.IMAPSession = self.orig
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_exponential_backoff_skip_and_reset(self):
+        acc = self.acc
+        # 第 1 次失败：冷却 10 分钟
+        self.engine.scan_account(acc)
+        self.assertEqual(len(self.attempts), 1)
+        self.assertEqual(self.s.get_settings().get(f"auth_fails:{acc['id']}"), 1)
+        until1 = self.engine._auth_cooldown[acc["id"]]
+        self.assertTrue(590 <= until1 - time.time() <= 600)
+
+        # 冷却期内自动同步不再尝试登录
+        self.engine.scan_account(acc)
+        self.engine.load_panels()
+        self.assertEqual(len(self.attempts), 1)
+
+        # 重启软件（新 Engine 实例）仍遵守磁盘上的冷却，避免反复登录
+        self.engine = self._make_engine()
+        self.engine.scan_account(acc)
+        self.assertEqual(len(self.attempts), 1)
+
+        # 冷却结束后再次失败：退避升级为 30 分钟
+        self.engine._auth_cooldown[acc["id"]] = time.time() - 1
+        self.engine.scan_account(acc)
+        self.assertEqual(len(self.attempts), 2)
+        self.assertEqual(self.s.get_settings().get(f"auth_fails:{acc['id']}"), 2)
+        self.assertTrue(1790 <= self.engine._auth_cooldown[acc["id"]] - time.time() <= 1800)
+
+        # 有了网络也仍在冷却：不再尝试
+        self.engine.scan_account(acc)
+        self.assertEqual(len(self.attempts), 2)
+
+        # 点了【重连】：立即重试（冷却清零后重新从第 1 次计数）
+        self.engine.rescan_account(acc["id"])
+        self.assertEqual(len(self.attempts), 3)
+        self.assertEqual(self.s.get_settings().get(f"auth_fails:{acc['id']}"), 1)
+
+        # 用户改了密码：旧冷却自动作废，无需等退避
+        until = self.s.get_settings().get(f"auth_until:{acc['id']}")
+        self.assertGreater(until, time.time())
+        self.s.update_account(acc["id"], {"auth_code": "new-secret-pw"})
+        self.engine.scan_account(self.s.get_account(acc["id"]))
+        self.assertEqual(len(self.attempts), 4, "改密码后应立刻允许重新登录")
+
+    def test_log_mentions_server_message_and_backoff(self):
+        self.engine.scan_account(self.acc)
+        warns = [m for lvl, _, m in self.logs if lvl == "warn"]
+        self.assertTrue(warns)
+        self.assertIn("Incorrect username or password", warns[-1])
+        self.assertIn("10 分钟", warns[-1])
+        self.assertIn("重连", warns[-1])
 
 
 if __name__ == "__main__":

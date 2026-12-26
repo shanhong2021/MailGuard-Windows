@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import time
@@ -66,6 +67,7 @@ class Engine:
         self.panels_ready = emit_panels
         self._last_panels: dict[str, list[MailItem]] = {}
         self._auth_cooldown: dict[str, float] = {}
+        self._auth_fails: dict[str, int] = {}
         self._cache_path = os.path.join(storage.dir, "panels_cache.json")
         self._cache_saved_at = 0.0
         # 由 UI 注入：当用户手动操作在等待时返回 True，自动扫描立即让路
@@ -116,25 +118,87 @@ class Engine:
         if used:
             self.storage.set_setting("imap_login_user:" + account["id"], used)
 
+    # 认证失败的退避时间（秒）：10 分钟 → 30 分钟 → 2 小时 → 6 小时 → 12 小时。
+    # 密码错/账号被临时锁时如果每 10 分钟就自动重试，会不断重置邮箱的失败计数导致永远解不开。
+    AUTH_BACKOFF = (600, 1800, 7200, 21600, 43200)
+
+    @staticmethod
+    def _auth_sig(account: dict) -> str:
+        raw = f"{account.get('provider', '')}|{account.get('username', '')}|{account.get('auth_code', '')}"
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:16]
+
+    def _cooldown_until(self, account: dict, settings: dict) -> float:
+        """返回该账号的认证冷却截止时间；若用户改过密码/账号信息，自动作废旧冷却。"""
+        acc_id = account["id"]
+        until = self._auth_cooldown.get(acc_id, 0.0)
+        if until <= 0:
+            try:
+                until = float(settings.get("auth_until:" + acc_id, 0) or 0)
+            except (TypeError, ValueError):
+                until = 0.0
+            if until > 0:
+                self._auth_cooldown[acc_id] = until
+        if until <= time.time():
+            return 0.0
+        # 账号的密码/用户名变了：视为用户已处理，立即允许重试
+        saved_sig = settings.get("auth_sig:" + acc_id)
+        if saved_sig and saved_sig != self._auth_sig(account):
+            self._reset_auth_failure(account)
+            return 0.0
+        return until
+
+    def _reset_auth_failure(self, account: dict) -> None:
+        acc_id = account["id"]
+        self._auth_cooldown.pop(acc_id, None)
+        self._auth_fails.pop(acc_id, None)
+        try:
+            settings = self._settings()
+            if settings.get("auth_until:" + acc_id) or settings.get("auth_fails:" + acc_id):
+                self.storage.set_setting("auth_fails:" + acc_id, 0)
+                self.storage.set_setting("auth_until:" + acc_id, 0)
+        except Exception:
+            pass
+
     @contextlib.contextmanager
     def _session(self, account: dict, settings: dict, respect_cooldown: bool = True):
-        acc_id = account["id"]
-        if respect_cooldown and time.time() < self._auth_cooldown.get(acc_id, 0):
+        if respect_cooldown and time.time() < self._cooldown_until(account, settings):
             raise _CooldownSkip()
         acc = self._account_for_imap(account)
         with IMAPSession(acc, settings) as session:
+            self._reset_auth_failure(account)
             self._remember_login(acc, session)
             yield session
 
     def _handle_auth_failure(self, account_id: str, label: str, exc: Exception) -> None:
         if "校验失败" in str(exc) or "AUTHENTICATIONFAILED" in str(exc).upper():
-            self._auth_cooldown[account_id] = time.time() + 600
+            settings = self._settings()
+            account = self.storage.get_account(account_id) or {}
+            try:
+                fails = int(settings.get(f"auth_fails:{account_id}", 0) or 0) + 1
+            except (TypeError, ValueError):
+                fails = 1
+            delay = self.AUTH_BACKOFF[min(fails - 1, len(self.AUTH_BACKOFF) - 1)]
+            until = time.time() + delay
+            self._auth_fails[account_id] = fails
+            self._auth_cooldown[account_id] = until
+            try:
+                self.storage.set_setting(f"auth_fails:{account_id}", fails)
+                self.storage.set_setting(f"auth_until:{account_id}", until)
+                self.storage.set_setting(f"auth_sig:{account_id}", self._auth_sig(account))
+            except Exception:
+                pass
+            wait = f"{delay // 60} 分钟" if delay < 3600 else f"{delay // 3600} 小时"
+            server_msg = str(exc)
+            if len(server_msg) > 120:
+                server_msg = server_msg[:120] + "…"
             self.log("warn", label,
-                     "认证失败：已暂停该账号自动同步 10 分钟（避免频繁登录触发邮箱临时封锁），"
-                     "可随时点【重连】立即重试。Yahoo 日本请确认：①使用 Yahoo! JAPAN ID 登录密码（Yahoo 日本没有应用专用密码）；"
-                     "②网页版 設定 → IMAP/POP/SMTPアクセス 已设为「許可する」且 IMAP 已开启；"
-                     "③「海外からのアクセス制限」已设为「無効」（用 VPN 也会被判定为海外）；"
-                     "若被 F003 临时锁定请等待 6–8 小时，不要反复点重连")
+                     f"认证被服务器拒绝（{server_msg}）。连续第 {fails} 次失败，"
+                     f"已暂停该账号自动重试 {wait}（避免反复登录让邮箱临时锁定越锁越久），"
+                     "可随时点【重连】立即重试。Yahoo 日本请核对："
+                     "①填写 Yahoo! JAPAN ID 登录密码（Yahoo 日本没有应用专用密码），且与网页登录密码一致；"
+                     "②設定 → IMAP/POP/SMTPアクセス：「公式サービス以外からのアクセス」= 許可する，IMAP 和 SMTP = 利用する，并点保存；"
+                     "③同页「海外からのアクセス制限」= 無効；"
+                     "④失败多次会被临时锁定数小时，锁定期间请勿反复重试")
 
     # ---------- 面板缓存辅助 ----------
     @staticmethod
@@ -481,7 +545,7 @@ class Engine:
         if not account:
             return
         label = self.account_label(account)
-        self._auth_cooldown.pop(account_id, None)
+        self._reset_auth_failure(account)
         self.progress(1, 1, f"正在重连 {label} …")
         self.scan_account(account)
         self.load_panels()

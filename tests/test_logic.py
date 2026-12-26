@@ -2,6 +2,7 @@
 """离线单元测试：编码、解析、分类优先级、持久化、引擎容错。"""
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import sys
@@ -493,6 +494,57 @@ class TestEngine(unittest.TestCase):
         eng3 = Engine(self.s, lambda *a: None, lambda *a: None, lambda *a: None, lambda *a: None)
         cached2 = eng3.load_cached_panels()
         self.assertEqual([m.sender for m in cached2[config.PANEL_GREY]], ["other@x.com"])
+
+    def test_load_panels_keeps_previous_items_when_account_fails(self):
+        """某个账号同步失败/冷却时，保留它上次的面板邮件，不清空界面与缓存。"""
+        mod = __import__("mail_guard.engine", fromlist=["IMAPSession"])
+        orig = mod.IMAPSession
+        acc2 = self.s.add_account({"provider": "QQ", "username": "two@qq.com", "auth_code": "auth"})
+        self.s.set_rule("vip@x.com", config.CAT_WHITE)
+
+        s1 = FakeSession(self.acc, {})
+        s2 = FakeSession(acc2, {})
+        s2.folders["灰箱"] = encode_mutf7("灰箱")
+        s2.folders["验证码箱"] = encode_mutf7("验证码箱")
+        s2.data["INBOX"] = [("201", build_raw_mail("other2@x.com", "News2", "hello"))]
+        s2.data["灰箱"] = [("301", build_raw_mail("grey2@x.com", "Grey2", "hello"))]
+        fail = {"acc1": False}
+
+        def factory(account, settings):
+            if account["id"] == self.acc["id"]:
+                if fail["acc1"]:
+                    raise NetworkError("模拟网络中断")
+                return s1
+            return s2
+
+        mod.IMAPSession = factory
+        try:
+            panels = self.engine.load_panels()
+            self.assertEqual([m.account_id for m in panels[config.PANEL_WHITE]], [self.acc["id"]])
+            self.assertEqual([m.account_id for m in panels[config.PANEL_GREY]], [acc2["id"]])
+
+            # 账号1 连接失败后重新加载：其白箱邮件必须保留，账号2 的数据正常刷新
+            fail["acc1"] = True
+            panels2 = self.engine.load_panels()
+            self.assertEqual([m.account_id for m in panels2[config.PANEL_WHITE]], [self.acc["id"]],
+                             "失败账号的白箱邮件被清空")
+            self.assertEqual([m.account_id for m in panels2[config.PANEL_GREY]], [acc2["id"]])
+            self.assertEqual(len(self.engine._last_panels[config.PANEL_WHITE]), 1)
+            # 推送与缓存同样保留数据
+            self.assertEqual([m.account_id for m in self.panels[config.PANEL_WHITE]], [self.acc["id"]])
+            with open(os.path.join(self.tmp, "panels_cache.json"), encoding="utf-8") as f:
+                cache = json.load(f)
+            self.assertEqual([it["account_id"] for it in cache["white"]], [self.acc["id"]])
+            self.assertTrue(any("保留该账号上次同步的邮件" in msg for _, _, msg in self.logs))
+
+            # 账号1 恢复后正常刷新，且不重复保留旧数据
+            fail["acc1"] = False
+            panels3 = self.engine.load_panels()
+            self.assertEqual([m.account_id for m in panels3[config.PANEL_WHITE]], [self.acc["id"]])
+            self.assertEqual(len(panels3[config.PANEL_WHITE]), 1, "账号恢复后出现重复邮件")
+            self.assertEqual(len(panels3[config.PANEL_GREY]), 1)
+        finally:
+            mod.IMAPSession = orig
 
 
 

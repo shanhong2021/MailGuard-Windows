@@ -6,7 +6,7 @@ import os
 import sys
 
 APP_NAME = "邮件四分类管家"
-APP_VERSION = "1.2.1"
+APP_VERSION = "1.2.2"
 
 # 安卓版与 Windows 版分开发布；Windows 端展示该地址的下载二维码
 ANDROID_DOWNLOAD_URL = "https://github.com/shanhong2021/MailGuard-Android/releases/latest/download/MailGuard-Android.apk"

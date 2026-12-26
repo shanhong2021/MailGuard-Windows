@@ -442,13 +442,32 @@ class Engine:
         rules = self.storage.get_rules()
         cap = int(settings.get("max_fetch_per_folder", 500))
         result: dict[str, list[MailItem]] = {p: [] for p in config.PANELS}
+        # 上次成功的面板数据（启动时来自本地缓存）。某个账号本次同步失败（网络抖动/认证冷却）时
+        # 保留该账号上次的数据，绝不因为一个邮箱暂时连不上就把它所有邮件从界面和缓存里抹掉。
+        prev_by_acc: dict[str, dict[str, list[MailItem]]] = {}
+        for p in config.PANELS:
+            for m in self._last_panels.get(p, []):
+                prev_by_acc.setdefault(m.account_id, {}).setdefault(p, []).append(m)
+        keep_accs: set[str] = set()
+
+        def merged() -> dict[str, list[MailItem]]:
+            out = {p: list(v) for p, v in result.items()}
+            for acc_id in keep_accs:
+                for p, items in prev_by_acc.get(acc_id, {}).items():
+                    out[p].extend(items)
+            for p in config.PANELS:
+                out[p].sort(key=self._sort_key, reverse=True)
+            return out
 
         for idx, account in enumerate(accounts, start=1):
+            acc_id = account["id"]
             label = self.account_label(account)
             self.progress(idx, len(accounts), f"正在同步 {label} …")
+            fresh: dict[str, list[MailItem]] = {p: [] for p in config.PANELS}
+            ok = False
             try:
                 with self._session(account, settings) as session:
-                    self.status(account["id"], "online")
+                    self.status(acc_id, "online")
                     session.ensure_folder(config.FOLDER_CODE)
                     session.ensure_folder(config.FOLDER_GREY)
                     junk_raw = session.find_junk_folder()
@@ -463,8 +482,8 @@ class Engine:
                         for mail in session.fetch_headers_batch(uids):
                             if white_only and self._rule_for(rules, mail.sender) != config.CAT_WHITE:
                                 continue
-                            result[panel].append(self._make_item(account, shades[account["id"]], panel,
-                                                                 display_name, mail))
+                            fresh[panel].append(self._make_item(account, shades[account["id"]], panel,
+                                                                display_name, mail))
 
                     # 先处理灰箱：已加入名单（黑/白/码）却还留在灰箱的旧邮件，按规则移回目标文件夹，
                     # 随后加载其它文件夹时会立刻在正确面板里出现，不再“加入黑了还在灰箱出现”
@@ -476,7 +495,7 @@ class Engine:
                             if rule in (config.CAT_BLACK, config.CAT_WHITE, config.CAT_CODE):
                                 misplaced.setdefault(rule, []).append(mail.uid)
                             else:
-                                result[config.PANEL_GREY].append(
+                                fresh[config.PANEL_GREY].append(
                                     self._make_item(account, shades[account["id"]], config.PANEL_GREY,
                                                     config.FOLDER_GREY, mail))
                         moved_notes: list[str] = []
@@ -498,25 +517,32 @@ class Engine:
                         junk_name = self._display_for_raw(session, junk_raw)
                         if junk_name:
                             fetch_folder(junk_name, config.PANEL_JUNK)
+                ok = True
             except _CooldownSkip:
-                continue
+                pass
             except NetworkError as exc:
-                self.status(account["id"], "offline")
+                self.status(acc_id, "offline")
                 self.log("error", label, f"读取邮件失败：{exc}")
-                self._handle_auth_failure(account["id"], label, exc)
+                self._handle_auth_failure(acc_id, label, exc)
             except Exception as exc:
-                self.status(account["id"], "offline")
+                self.status(acc_id, "offline")
                 self.log("error", label, f"读取邮件异常：{exc}")
-            # 每同步完一个账号就先刷新面板，用户不必等所有邮箱全部跑完
-            for panel in config.PANELS:
-                result[panel].sort(key=self._sort_key, reverse=True)
-            self._emit_panels({p: list(v) for p, v in result.items()})
 
-        for panel in config.PANELS:
-            result[panel].sort(key=self._sort_key, reverse=True)
-        self._emit_panels(result)
+            if ok:
+                for p in config.PANELS:
+                    result[p].extend(fresh[p])
+                keep_accs.discard(acc_id)
+            else:
+                keep_accs.add(acc_id)
+                if acc_id in prev_by_acc:
+                    self.log("info", label, "本次未完成同步，面板保留该账号上次同步的邮件（不会清空）")
+            # 每同步完一个账号就先刷新面板（含失败账号保留的上次数据），用户不必等所有邮箱全部跑完
+            self._emit_panels(merged())
+
+        final = merged()
+        self._emit_panels(final)
         self._save_panels_cache(force=True)
-        return result
+        return final
 
     def _scan_accounts(self, accounts: list[dict]) -> None:
         total = max(1, len(accounts))

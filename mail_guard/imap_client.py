@@ -7,6 +7,7 @@ import email
 import email.header
 import email.policy
 import email.utils
+import html
 import imaplib
 import re
 import socket
@@ -191,6 +192,17 @@ def _decode_header_value(raw: str | None) -> str:
         return str(raw).strip()
 
 
+def _html_to_text(raw_html: str) -> str:
+    """把 HTML 正文转成保留段落换行的可读纯文本，供完整预览显示。"""
+    text = re.sub(r"(?is)<(script|style)[^>]*>.*?</\1>", " ", raw_html)
+    text = re.sub(r"(?i)<br\s*/?>", "\n", text)
+    text = re.sub(r"(?i)</(p|div|tr|li|h[1-6]|table|blockquote|section)>", "\n", text)
+    text = re.sub(r"<[^>]+>", "", text)
+    text = html.unescape(text).replace("\r\n", "\n").replace("\r", "\n")
+    lines = [re.sub(r"[ \t\u00a0]+", " ", line).strip() for line in text.split("\n")]
+    return "\n".join(line for line in lines if line)
+
+
 def parse_message(raw: bytes, uid: str, flags: str = "") -> MailInfo:
     """解析 RFC822 邮件，兼容中文/日文编码。"""
     try:
@@ -232,9 +244,10 @@ def parse_message(raw: bytes, uid: str, flags: str = "") -> MailInfo:
                 for part in msg.walk():
                     if part.get_content_type() == "text/html" and "attachment" not in str(part.get("Content-Disposition") or "").lower():
                         try:
-                            plain = re.sub(r"<[^>]+>", " ", part.get_content())
+                            plain = _html_to_text(part.get_content())
                         except Exception:
-                            pass
+                            payload = part.get_payload(decode=True) or b""
+                            plain = _html_to_text(payload.decode("utf-8", errors="replace"))
                         break
         else:
             try:
@@ -249,6 +262,8 @@ def parse_message(raw: bytes, uid: str, flags: str = "") -> MailInfo:
                         continue
                 else:
                     plain = payload.decode("utf-8", errors="replace")
+            if msg.get_content_type() == "text/html":
+                plain = _html_to_text(plain)
     except Exception:
         plain = ""
 
@@ -263,7 +278,7 @@ def parse_message(raw: bytes, uid: str, flags: str = "") -> MailInfo:
         subject=subject,
         date_str=date_str,
         snippet=snippet,
-        body_text=plain[:8000],
+        body_text=plain[:200000],
         flags=flags,
     )
 

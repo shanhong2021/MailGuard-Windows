@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mail_guard import config
 from mail_guard.engine import MailItem
 from mail_guard.storage import Storage
-from mail_guard.ui import AccountDialog, App, PANEL_BUTTONS
+from mail_guard.ui import AccountDialog, App, PANEL_BUTTONS, Worker
 
 
 def fake_item(panel: str, account_id: str = "a1", provider: str = "QQ", uid: str = "1") -> MailItem:
@@ -28,9 +28,18 @@ def main():
         app.update()
         # 主窗口必须留出任务栏边距，且关键按钮在窗口可视范围内
         assert app.winfo_rooty() + app.winfo_height() <= app.winfo_screenheight() - 30, "主窗口超出屏幕底部"
+        assert "完整正文" in app.preview.master.cget("text"), "预览标题未标明完整正文"
+        probe = fake_item(config.PANEL_WHITE, uid="probe")
+        app.on_row_selected(probe)
+        assert "正在加载完整正文" in app.preview.get("1.0", "end")
+        app._apply_preview_body(probe.key, "正文第一行\n正文第二行")
+        rendered = app.preview.get("1.0", "end")
+        assert "正在加载完整正文" not in rendered, "加载提示未被完整正文替换"
+        assert "\n──────────────────────────────────────────────\n正文第一行\n正文第二行\n" in rendered
         for panel, cats in PANEL_BUTTONS.items():
             app.switch_panel(panel)
             app.update()
+            assert app.mail_list.empty_hint and "\n" in app.mail_list.empty_hint, f"{panel}: 空列表缺少说明提示"
             visible = {c for c, b in app.action_buttons.items() if b.winfo_manager()}
             assert visible == set(cats), f"{panel}: {visible} != {set(cats)}"
             # 删除按钮在所有面板保持可见；勾选后（含垃圾箱、含后台同步中）都可用
@@ -123,6 +132,17 @@ def main():
         assert app.account_filter is None and len(app._visible_items()) == 2
         assert "HotmailJP" in config.PROVIDERS, "Hotmail 日本预设缺失"
         app.on_close()
+
+        # 后台任务优先级：人工加入/删除必须排在自动同步前，且定时刷新不堆积
+        w = Worker(app.engine, lambda *a: None)
+        w.submit(("refresh",))
+        w.submit(("refresh",))
+        w.submit(("manual", {}, config.CAT_WHITE))
+        w.submit(("delete", []))
+        assert w.has_urgent(), "人工操作未标记为紧急任务"
+        order = [w._queue.get_nowait()[2][0] for _ in range(3)]
+        assert order == ["manual", "delete", "refresh"], f"任务优先级错误：{order}"
+        assert w._queue.empty(), "重复定时刷新未去重"
         print("UI_SMOKE_OK")
     finally:
         shutil.rmtree(tmp, ignore_errors=True)

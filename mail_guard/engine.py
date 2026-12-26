@@ -53,6 +53,14 @@ class Engine:
         self.panels_ready = emit_panels
         self._last_panels: dict[str, list[MailItem]] = {}
         self._auth_cooldown: dict[str, float] = {}
+        # 由 UI 注入：当用户手动操作在等待时返回 True，自动扫描立即让路
+        self.should_yield: Callable[[], bool] | None = None
+
+    def _yield_to_user(self, label: str) -> bool:
+        if self.should_yield and self.should_yield():
+            self.log("info", label, "收到手动操作，已暂停自动归类，优先执行你的操作")
+            return True
+        return False
 
     # ---------- 账号展示信息 ----------
     def enabled_accounts(self) -> list[dict]:
@@ -168,6 +176,8 @@ class Engine:
                     self.log("info", label, f"发现 {len(candidates)} 封待处理收件箱邮件")
 
                 for uid in candidates:
+                    if self._yield_to_user(label):
+                        return
                     mail = session.fetch_mail(uid)
                     if mail is None:
                         continue
@@ -297,6 +307,8 @@ class Engine:
         # 先把现有邮件快速铺到四个面板，再后台逐账号自动归类，避免界面长时间空着
         self.load_panels()
         for idx, account in enumerate(accounts, start=1):
+            if self._yield_to_user("系统"):
+                return
             self.progress(idx, total, f"正在同步 {self.account_label(account)} …")
             self.scan_account(account)
         self.load_panels()

@@ -261,7 +261,7 @@ class MailListView(tk.Canvas):
         if w < 100:
             return
         bounds = self._col_bounds()
-        total_h = self.HEAD_H + len(self.items) * self.ROW_H
+        total_h = self.HEAD_H + (len(self.items) or 5) * self.ROW_H
         self.configure(scrollregion=(0, 0, w, total_h))
         # 表头
         self.create_rectangle((0, 0, w, self.HEAD_H), fill="#F8FAFD", outline="")
@@ -270,6 +270,15 @@ class MailListView(tk.Canvas):
             if title:
                 self.create_text((bounds[i][0] + 10, self.HEAD_H / 2), anchor="w", text=title,
                                  fill=MUTED, font=FONT_B)
+
+        if not self.items:
+            hint = getattr(self, "empty_hint", "暂无邮件")
+            for i, line in enumerate(hint.split("\n")):
+                self.create_text((w / 2, self.HEAD_H + 64 + i * 24), anchor="center", text=line,
+                                 fill="#64748B" if i == 0 else MUTED,
+                                 font=("Microsoft YaHei UI", 11 if i == 0 else 9,
+                                       "bold" if i == 0 else "normal"))
+            return
 
         for row, it in enumerate(self.items):
             y0 = self.HEAD_H + row * self.ROW_H
@@ -311,32 +320,63 @@ class MailListView(tk.Canvas):
 
 
 class Worker(threading.Thread):
+    """单线程任务队列：人工操作（加入/删除/重连）优先级高于自动同步，且定时刷新不堆积。"""
+    URGENT_KINDS = ("manual", "delete", "scan_account", "stop")
+    REFRESH_KINDS = ("startup", "refresh", "auto_refresh")
+
     def __init__(self, engine: Engine, emit):
         super().__init__(daemon=True)
         self.engine = engine
         self.emit = emit
-        self._queue: queue.Queue = queue.Queue()
+        self._queue: queue.PriorityQueue = queue.PriorityQueue()
+        self._seq = 0
+        self._lock = threading.Lock()
         self._stop_flag = False
+        self._running_kind: str | None = None
+
+    @staticmethod
+    def _priority(kind: str) -> int:
+        if kind in Worker.URGENT_KINDS:
+            return 0
+        if kind in ("startup", "panels_only"):
+            return 5
+        return 9  # 定时刷新排最后
 
     def submit(self, task: tuple):
-        self._queue.put(task)
+        kind = task[0]
+        with self._lock:
+            if kind in ("refresh", "auto_refresh"):
+                # 队列中已有待执行的自动同步时不再重复入队，避免用户操作被无限推后
+                queued = [entry[2][0] for entry in self._queue.queue]
+                if any(k in self.REFRESH_KINDS for k in queued) or self._running_kind in self.REFRESH_KINDS:
+                    return
+            self._seq += 1
+            self._queue.put((self._priority(kind), self._seq, task))
+
+    def has_urgent(self) -> bool:
+        with self._lock:
+            return any(entry[0] == 0 for entry in self._queue.queue)
 
     def stop(self):
         self._stop_flag = True
-        self._queue.put(("stop",))
+        with self._lock:
+            self._seq += 1
+            self._queue.put((0, self._seq, ("stop",)))
 
     def run(self):
         while not self._stop_flag:
             try:
-                task = self._queue.get(timeout=0.3)
+                _, _, task = self._queue.get(timeout=0.3)
             except queue.Empty:
                 continue
             kind = task[0]
             if kind == "stop":
+                self._queue.task_done()
                 break
+            self._running_kind = kind
             self.emit("busy", True)
             try:
-                if kind in ("startup", "refresh", "auto_refresh"):
+                if kind in self.REFRESH_KINDS:
                     self.engine.scan_all_and_load()
                 elif kind == "scan_account":
                     self.engine.rescan_account(task[1])
@@ -354,6 +394,7 @@ class Worker(threading.Thread):
             except Exception as exc:
                 self.emit("log", ("error", "系统", f"后台任务异常：{exc}"))
             finally:
+                self._running_kind = None
                 self.emit("busy", False)
                 self._queue.task_done()
 
@@ -407,6 +448,7 @@ class App(tk.Tk):
             lambda data: emit("panels", data),
         )
         self.worker = Worker(self.engine, emit)
+        self.engine.should_yield = self.worker.has_urgent
         self._build_ui()
         self.refresh_account_bar()
         self.switch_panel(config.PANEL_CODE)
@@ -579,7 +621,7 @@ class App(tk.Tk):
         # 预览 + 日志：分隔条可左右拖动，默认预览占约 68%
         bottom = tk.PanedWindow(main_pane, orient="horizontal", bg=BG,
                                 sashwidth=8, sashrelief="flat", sashcursor="sb_h_double_arrow")
-        preview_frame = tk.LabelFrame(bottom, text=" 邮件预览（简短正文） ", bg=CARD, fg="#334155",
+        preview_frame = tk.LabelFrame(bottom, text=" 邮件完整正文预览（可滚动查看） ", bg=CARD, fg="#334155",
                                       font=FONT_B, highlightthickness=1, highlightbackground=BORDER, bd=0)
         self.preview = tk.Text(preview_frame, wrap="word", bg=CARD, fg=TEXT, font=FONT,
                                relief="flat", bd=0, padx=12, pady=8, state="disabled")
@@ -628,6 +670,8 @@ class App(tk.Tk):
             ok, info = payload
             if ok:
                 self.status_label.config(text=f"操作完成：{info}")
+            else:
+                self.status_label.config(text=f"操作未完成：{info}（详情见运行日志）")
 
     def on_progress(self, current, total, text):
         self.progress_row.pack(fill="x")
@@ -822,11 +866,11 @@ class App(tk.Tk):
                          border="#B9D0FF" if p == panel else "#EEF1F7")
         self.panel_title.config(text=config.PANEL_TITLES[panel])
         self.var_select_all.set(False)
-        for cat, b in self.action_buttons.items():
-            if cat in PANEL_BUTTONS[panel]:
-                b.pack(side="left", padx=4)
-            else:
-                b.pack_forget()
+        # 先全部取消再按固定顺序排列，避免 pack_forget/repack 导致按钮顺序随切换漂移
+        for b in self.action_buttons.values():
+            b.pack_forget()
+        for cat in PANEL_BUTTONS[panel]:
+            self.action_buttons[cat].pack(side="left", padx=4)
         # 删除按钮位置固定，切到任意面板都不会“消失”
         self._render_table()
 
@@ -847,9 +891,29 @@ class App(tk.Tk):
             return [it for it in items if it.account_id == self.account_filter]
         return items
 
+    def _empty_hint(self, visible_items: list) -> str:
+        if visible_items:
+            return ""
+        if self.account_filter and any(self.current_items.values()):
+            return ("当前筛选条件下没有邮件\n"
+                    "点顶部【全部账号】或下拉框中的「全部 XX」可查看其它邮箱")
+        hints = {
+            config.PANEL_CODE: "码箱暂无验证码邮件\n自动识别到验证码后会立刻出现在这里（不会自动删除）",
+            config.PANEL_WHITE: ("白箱暂无邮件\n"
+                                 "这里只显示你手动加入白名单的发件人留在收件箱的邮件\n"
+                                 "普通新邮件会自动进入灰箱，不会自动放进白箱"),
+            config.PANEL_GREY: "灰箱暂无邮件\n非验证码、非白/黑名单的新邮件会自动进入这里",
+            config.PANEL_JUNK: "原生垃圾箱暂无邮件\n手动加入黑名单的发件人邮件会移动到这里",
+        }
+        base = hints.get(self.current_panel, "暂无邮件")
+        if self._busy and not any(self.current_items.values()):
+            base = "正在同步邮箱并加载邮件，请稍候…\n" + base
+        return base
+
     def _render_table(self, keep_selection: bool = False):
         items = self._visible_items()
         self.panel_count.config(text=f"{len(items)} 封")
+        self.mail_list.empty_hint = self._empty_hint(items)
         prev_item = None
         if keep_selection and 0 <= self.mail_list.selected < len(self.mail_list.items):
             prev_item = self.mail_list.items[self.mail_list.selected]
@@ -857,6 +921,7 @@ class App(tk.Tk):
         still_same = (prev_item is not None and 0 <= self.mail_list.selected < len(items)
                       and self.mail_list.same_item(prev_item, items[self.mail_list.selected]))
         if not still_same:
+            self._preview_key = None
             self.preview.config(state="normal")
             self.preview.delete("1.0", "end")
             self.preview.config(state="disabled")
@@ -882,7 +947,7 @@ class App(tk.Tk):
         fg, bg = chip_style(item.provider, item.shade)
         self._preview_key = item.key
         cached = self._preview_cache.get(item.key)
-        body = item.snippet or cached or ("（无正文内容）" if cached is not None else "（正在加载正文…）")
+        body = cached if cached is not None else "（正在加载完整正文…）"
         self.preview.config(state="normal")
         self.preview.delete("1.0", "end")
         self.preview.insert("end", item.subject + "\n", "head")
@@ -890,8 +955,10 @@ class App(tk.Tk):
         self.preview.insert("end", f"发件人：{item.sender_name or item.sender} <{item.sender}>\n", "meta")
         self.preview.insert("end", f"时间：{item.date_str}    文件夹：{item.folder}\n", "meta")
         self.preview.insert("end", "─" * 46 + "\n", "meta")
-        self._preview_body_index = self.preview.index("end")
-        self.preview.insert("end", body, "body")
+        # 用显式 mark 标记正文起点，避免 Tkinter Text 末尾隐式换行导致的索引偏移
+        self.preview.mark_set("body_start", "end-1c")
+        self.preview.mark_gravity("body_start", "left")
+        self.preview.insert("body_start", "\n" + body, "body")
         self.preview.tag_configure("head", font=("Microsoft YaHei UI", 12, "bold"), foreground="#111827")
         self.preview.tag_configure("meta", font=("Microsoft YaHei UI", 9), foreground=fg)
         self.preview.tag_configure("body", font=FONT, foreground=TEXT)
@@ -910,10 +977,10 @@ class App(tk.Tk):
             with IMAPSession(acc, self.storage.get_settings()) as session:
                 session.select(item.folder)
                 mail = session.fetch_mail(str(item.uid))
-            body = (mail.body_text or mail.snippet or "（无正文内容）") if mail else "（无正文内容）"
+            body = (mail.body_text or mail.snippet or "（此邮件没有正文内容）") if mail else "（邮件已不存在或已被移动，无法加载正文）"
+            self._preview_cache[item.key] = body
         except Exception as exc:
             body = f"（正文加载失败：{exc}）"
-        self._preview_cache[item.key] = body
         if not self._destroyed:
             try:
                 self.after(0, lambda: self._apply_preview_body(item.key, body))
@@ -924,8 +991,9 @@ class App(tk.Tk):
         if self._destroyed or self._preview_key != key:
             return
         self.preview.config(state="normal")
-        self.preview.delete(getattr(self, "_preview_body_index", "1.0"), "end")
-        self.preview.insert("end", body, "body")
+        start = "body_start" if "body_start" in self.preview.mark_names() else "1.0"
+        self.preview.delete(start, "end")
+        self.preview.insert(start, "\n" + body, "body")
         self.preview.config(state="disabled")
 
     def on_manual_action(self, category):
@@ -934,6 +1002,9 @@ class App(tk.Tk):
         if row < 0 or row >= len(items):
             return
         it = items[row]
+        # 确保二次确认弹窗出现在最前，避免被其它窗口遮挡看起来像“点了没反应”
+        self.lift()
+        self.focus_force()
         if not messagebox.askyesno(
             "确认人工分类",
             f"将发件人 {it.sender} 加入【{config.CATEGORY_NAMES[category]}】？\n\n"
@@ -943,6 +1014,8 @@ class App(tk.Tk):
             parent=self,
         ):
             return
+        self.append_log("info", "系统", f"已提交【加入{config.CATEGORY_SHORT[category]}】｜{it.sender}，将优先执行")
+        self.status_label.config(text=f"正在执行：加入{config.CATEGORY_SHORT[category]} …")
         self.worker.submit(("manual", it.to_dict(), category))
 
     def on_delete_selected(self):
@@ -954,6 +1027,8 @@ class App(tk.Tk):
             messagebox.showinfo("提示", "请先勾选要清除的邮件。", parent=self)
             return
         accounts = sorted({it.account_label for it in chosen})
+        self.lift()
+        self.focus_force()
         if not messagebox.askyesno(
             "⚠️ 永久删除二次确认",
             f"即将永久删除 {len(chosen)} 封邮件，涉及账号：{', '.join(accounts)}\n\n"
@@ -963,8 +1038,8 @@ class App(tk.Tk):
             default="no",
         ):
             return
-        if self._busy:
-            self.append_log("info", "系统", f"正在同步中，已排队删除 {len(chosen)} 封邮件，同步结束后自动执行")
+        self.append_log("info", "系统", f"已提交永久删除 {len(chosen)} 封邮件，将中断当前自动同步优先执行")
+        self.status_label.config(text=f"正在执行：永久删除 {len(chosen)} 封邮件 …")
         self.worker.submit(("delete", [it.to_dict() for it in chosen]))
         self.var_select_all.set(False)
         self.mail_list.checked.clear()

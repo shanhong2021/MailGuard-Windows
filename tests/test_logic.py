@@ -623,5 +623,60 @@ class TestIMAPCommands(unittest.TestCase):
             imaplib.IMAP4_SSL = orig
 
 
+    def test_auto_scan_yields_to_user_action(self):
+        """用户手动操作排队时，自动归类应立刻让路，避免按钮点下去长时间无反应。"""
+        from mail_guard import engine as engine_mod
+
+        tmp = tempfile.mkdtemp()
+        try:
+            s = Storage(tmp)
+            acc = s.add_account({"provider": "Gmail", "username": "me@gmail.com",
+                                 "auth_code": "app", "enabled": True})
+            sess = FakeSession(acc, {})
+            orig = engine_mod.IMAPSession
+            engine_mod.IMAPSession = lambda a, st: sess
+            try:
+                logs = []
+                eng = Engine(s, lambda lvl, label, msg: logs.append(msg),
+                             lambda *a: None, lambda *a: None, lambda d: None)
+                state = {"urgent": False}
+                eng.should_yield = lambda: state["urgent"]
+                # 自动扫描第一封后，模拟用户提交了手动操作
+                orig_fetch = sess.fetch_mail
+                def fetch_and_request(uid):
+                    state["urgent"] = True
+                    return orig_fetch(uid)
+                sess.fetch_mail = fetch_and_request
+                eng.scan_account(acc)
+                self.assertEqual(len(sess.moves), 1, "收到手动操作后仍继续自动归类")
+                self.assertTrue(any("优先执行你的操作" in m for m in logs))
+            finally:
+                engine_mod.IMAPSession = orig
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
+    def test_full_body_text_from_html_and_long_plain(self):
+        """预览需要完整正文：HTML 转可读换行文本、解码实体，且不再截断到 8000 字。"""
+        long_line = "应当完整显示的正文内容" * 1200  # > 8000 字符
+        raw_html = (
+            "From: a@example.com\r\nSubject: HTML 全文\r\nDate: Fri, 25 Dec 2026 10:00:00 +0900\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n\r\n"
+            "<html><body><p>第一段 &amp; 内容</p><p>第二段<br>换行内容</p></body></html>"
+        ).encode("utf-8")
+        m = parse_message(raw_html, "1")
+        self.assertIn("第一段 & 内容", m.body_text)
+        self.assertIn("第二段\n换行内容", m.body_text)
+        self.assertNotIn("<p>", m.body_text)
+
+        raw_long = (
+            "From: a@example.com\r\nSubject: 长正文\r\nDate: Fri, 25 Dec 2026 10:00:00 +0900\r\n"
+            "Content-Type: text/plain; charset=utf-8\r\n\r\n" + long_line
+        ).encode("utf-8")
+        m2 = parse_message(raw_long, "2")
+        self.assertEqual(len(m2.body_text), len(long_line))
+        self.assertEqual(len(m2.snippet), 400)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -335,8 +335,15 @@ class IMAPSession:
             raise NetworkError("IMAP 未连接")
         return retry_call(lambda: fn(*args, **kwargs), self.max_retries)
 
+    @staticmethod
+    def _qfolder(raw: str) -> str:
+        """IMAP 文件夹名加引号；imaplib 不会自动转义参数。"""
+        return '"' + raw.replace("\\", "\\\\").replace('"', '\\"') + '"'
+
     def refresh_folders(self) -> dict[str, str]:
-        status, data = self._cmd(self.conn.list, "", "*")
+        # imaplib.list 默认参数为 ('""', '*')，必须传带引号的空串；
+        # 传 Python 空串 "" 会发出畸形命令 'LIST  *'，QQ 邮箱会返回 [CLIENTBUG] LIST parameters。
+        status, data = self._cmd(self.conn.list)
         if status != "OK":
             raise NetworkError(f"读取文件夹列表失败：{status}")
         mapping: dict[str, str] = {}
@@ -354,7 +361,7 @@ class IMAPSession:
         if name in self.folders:
             return self.folders[name]
         raw = encode_mutf7(name)
-        status, _ = self._cmd(self.conn.create, raw)
+        status, _ = self._cmd(self.conn.create, self._qfolder(raw))
         if status != "OK":
             # 某些服务器创建后需刷新列表才能识别
             self.refresh_folders()
@@ -377,7 +384,7 @@ class IMAPSession:
         return None
 
     def select(self, folder_name: str) -> int:
-        raw = folder_name if folder_name == "INBOX" else self.folders.get(folder_name, encode_mutf7(folder_name))
+        raw = "INBOX" if folder_name == "INBOX" else self._qfolder(self.folders.get(folder_name, encode_mutf7(folder_name)))
         status, data = self._cmd(self.conn.select, raw, False)
         if status != "OK":
             raise NetworkError(f"无法打开文件夹【{folder_name}】：{status}")
@@ -418,13 +425,13 @@ class IMAPSession:
     def move_uid(self, uid: str, dest_raw: str) -> None:
         """优先 UID MOVE；不支持则 COPY + \\Deleted + EXPUNGE。"""
         try:
-            status, _ = self.conn.uid("MOVE", uid, dest_raw)
+            status, _ = self.conn.uid("MOVE", uid, self._qfolder(dest_raw))
             if status == "OK":
                 return
         except Exception:
             # 服务器不支持 MOVE 或连接出错，交由带重试的 COPY 分支处理
             pass
-        status, _ = self._cmd(self.conn.uid, "COPY", uid, dest_raw)
+        status, _ = self._cmd(self.conn.uid, "COPY", uid, self._qfolder(dest_raw))
         if status != "OK":
             raise NetworkError(f"复制邮件失败：{status}")
         self.delete_uid(uid)

@@ -257,5 +257,32 @@ class TestEngine(unittest.TestCase):
             mod.IMAPSession = orig
 
 
+class TestIMAPCommands(unittest.TestCase):
+    def test_list_uses_imaplib_quoted_defaults(self):
+        """QQ 邮箱要求 LIST "" "*"，不能传 Python 空串造成 'LIST  *'。"""
+        from mail_guard.imap_client import IMAPSession
+        calls = []
+        code_raw = encode_mutf7("验证码箱")
+
+        class FakeConn:
+            def list(self, *args, **kwargs):
+                calls.append((args, kwargs))
+                return ("OK", [b'(\\HasNoChildren) "/" "INBOX"',
+                               ('(\\HasNoChildren) "/" "' + code_raw + '"').encode("ascii")])
+
+        sess = IMAPSession({"provider": "QQ"}, {})
+        sess.conn = FakeConn()
+        mapping = sess.refresh_folders()
+        self.assertEqual(calls, [((), {})])
+        self.assertEqual(mapping["INBOX"], "INBOX")
+        self.assertEqual(decode_mutf7(mapping["验证码箱"]), "验证码箱")
+
+    def test_folder_quoting(self):
+        from mail_guard.imap_client import IMAPSession
+        self.assertEqual(IMAPSession._qfolder("INBOX"), '"INBOX"')
+        self.assertEqual(IMAPSession._qfolder("&UXZO1mWHTvZZOQ-"), '"&UXZO1mWHTvZZOQ-"')
+        self.assertEqual(IMAPSession._qfolder('a"b\\c'), '"a\\"b\\\\c"')
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

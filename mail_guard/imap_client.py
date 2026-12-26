@@ -1,0 +1,438 @@
+# -*- coding: utf-8 -*-
+"""IMAP 底层客户端：modified UTF-7 文件夹名、重试容错、邮件解析与移动。"""
+from __future__ import annotations
+
+import base64
+import email
+import email.header
+import email.policy
+import email.utils
+import imaplib
+import re
+import socket
+import ssl
+import time
+from dataclasses import dataclass, field
+from email.utils import parsedate_to_datetime
+
+
+class NetworkError(Exception):
+    """网络/服务器异常，禁止移动邮件或修改本地名单。"""
+
+
+NETWORK_EXCEPTIONS = (
+    imaplib.IMAP4.error,
+    OSError,
+    socket.timeout,
+    ssl.SSLError,
+    TimeoutError,
+    ConnectionError,
+)
+
+
+# ---------- IMAP modified UTF-7 ----------
+def encode_mutf7(text: str) -> str:
+    out: list[str] = []
+    buf = bytearray()
+
+    def flush() -> None:
+        if buf:
+            b64 = base64.b64encode(bytes(buf)).decode("ascii").rstrip("=").replace(",", "/")
+            out.append("&" + b64 + "-")
+            buf.clear()
+
+    for ch in text:
+        code = ord(ch)
+        if 0x20 <= code <= 0x7E and ch != "&":
+            flush()
+            out.append(ch)
+        elif ch == "&":
+            flush()
+            out.append("&-")
+        else:
+            buf.extend(ch.encode("utf-16-be"))
+    flush()
+    return "".join(out)
+
+
+def decode_mutf7(text: str) -> str:
+    out: list[str] = []
+    i = 0
+    while i < len(text):
+        amp = text.find("&", i)
+        if amp < 0:
+            out.append(text[i:])
+            break
+        out.append(text[i:amp])
+        dash = text.find("-", amp + 1)
+        if dash < 0:
+            out.append(text[amp:])
+            break
+        part = text[amp + 1:dash]
+        if part == "":
+            out.append("&")
+        else:
+            b64 = part.replace(",", "+") + "=" * ((4 - len(part) % 4) % 4)
+            try:
+                out.append(base64.b64decode(b64).decode("utf-16-be"))
+            except Exception:
+                out.append(text[amp:dash + 1])
+        i = dash + 1
+    return "".join(out)
+
+
+def _read_quoted_or_literal(data: bytes, pos: int) -> tuple[bytes, int]:
+    """读取 LIST 响应中的引号串或字面量，返回原始字节与结束位置。"""
+    n = len(data)
+    while pos < n and data[pos] in (32, 9):
+        pos += 1
+    if pos >= n:
+        return b"", pos
+    if data[pos] == ord('"'):
+        pos += 1
+        buf = bytearray()
+        while pos < n:
+            c = data[pos]
+            if c == ord("\\") and pos + 1 < n:
+                buf.append(data[pos + 1])
+                pos += 2
+                continue
+            if c == ord('"'):
+                pos += 1
+                break
+            buf.append(c)
+            pos += 1
+        return bytes(buf), pos
+    if data[pos] == ord("{"):
+        end = data.find(b"}", pos)
+        if end < 0:
+            return b"", n
+        size = int(data[pos + 1:end].split(b"+")[0])
+        start = end + 1
+        if data[start:start + 2] == b"\r\n":
+            start += 2
+        return data[start:start + size], min(start + size, n)
+    end = pos
+    while end < n and data[end] not in (32, 9, 13, 10):
+        end += 1
+    return data[pos:end], end
+
+
+def parse_list_line(line: bytes) -> tuple[str, set[str]] | None:
+    """解析 LIST 响应行 -> (解码后的文件夹名, flags 集合)。"""
+    try:
+        line = line.strip()
+        if not line.startswith(b"("):
+            return None
+        depth = 0
+        flags_end = -1
+        in_quote = False
+        for i, c in enumerate(line):
+            if c == ord('"'):
+                in_quote = not in_quote
+            elif not in_quote and c == ord("("):
+                depth += 1
+            elif not in_quote and c == ord(")"):
+                depth -= 1
+                if depth == 0:
+                    flags_end = i
+                    break
+        if flags_end < 0:
+            return None
+        flags = {f.decode("ascii", errors="ignore").upper() for f in line[1:flags_end].split()}
+        pos = flags_end + 1
+        # delimiter token
+        _, pos = _read_quoted_or_literal(line, pos)
+        raw_name, _ = _read_quoted_or_literal(line, pos)
+        name = decode_mutf7(raw_name.decode("ascii", errors="replace"))
+        return name, flags
+    except Exception:
+        return None
+
+
+@dataclass
+class MailInfo:
+    uid: str
+    sender: str
+    sender_name: str
+    subject: str
+    date_str: str
+    snippet: str
+    body_text: str = field(repr=False, default="")
+    flags: str = ""
+
+
+def _decode_header_value(raw: str | None) -> str:
+    if not raw:
+        return ""
+    try:
+        parts = email.header.decode_header(raw)
+        chunks: list[str] = []
+        for text, charset in parts:
+            if isinstance(text, bytes):
+                cs = charset or "utf-8"
+                try:
+                    chunks.append(text.decode(cs, errors="replace"))
+                except (LookupError, UnicodeError):
+                    try:
+                        chunks.append(text.decode("utf-8", errors="replace"))
+                    except Exception:
+                        chunks.append(text.decode("latin-1", errors="replace"))
+            else:
+                chunks.append(str(text))
+        return "".join(chunks).strip()
+    except Exception:
+        return str(raw).strip()
+
+
+def parse_message(raw: bytes, uid: str, flags: str = "") -> MailInfo:
+    """解析 RFC822 邮件，兼容中文/日文编码。"""
+    try:
+        msg = email.message_from_bytes(raw, policy=email.policy.default)
+    except Exception:
+        msg = email.message_from_bytes(raw)
+    from_raw = _decode_header_value(msg.get("From"))
+    sender_name, sender = email.utils.parseaddr(from_raw)
+    if not sender:
+        sender = sender_name or from_raw or "(未知发件人)"
+        sender_name = ""
+    sender = sender.strip().lower()
+    sender_name = _decode_header_value(sender_name)
+    subject = _decode_header_value(msg.get("Subject")) or "(无主题)"
+
+    date_str = ""
+    date_raw = msg.get("Date")
+    if date_raw:
+        try:
+            dt = parsedate_to_datetime(str(date_raw))
+            date_str = dt.strftime("%Y-%m-%d %H:%M")
+        except Exception:
+            date_str = str(date_raw)[:32]
+
+    plain = ""
+    try:
+        if msg.is_multipart():
+            for part in msg.walk():
+                ctype = part.get_content_type()
+                disp = str(part.get("Content-Disposition") or "")
+                if ctype == "text/plain" and "attachment" not in disp.lower():
+                    try:
+                        plain = part.get_content()
+                    except Exception:
+                        payload = part.get_payload(decode=True) or b""
+                        plain = payload.decode("utf-8", errors="replace")
+                    break
+            if not plain:
+                for part in msg.walk():
+                    if part.get_content_type() == "text/html" and "attachment" not in str(part.get("Content-Disposition") or "").lower():
+                        try:
+                            plain = re.sub(r"<[^>]+>", " ", part.get_content())
+                        except Exception:
+                            pass
+                        break
+        else:
+            try:
+                plain = msg.get_content()
+            except Exception:
+                payload = msg.get_payload(decode=True) or b""
+                for enc in ("utf-8", "gb18030", "iso-2022-jp", "shift_jis", "latin-1"):
+                    try:
+                        plain = payload.decode(enc)
+                        break
+                    except UnicodeDecodeError:
+                        continue
+                else:
+                    plain = payload.decode("utf-8", errors="replace")
+    except Exception:
+        plain = ""
+
+    if not isinstance(plain, str):
+        plain = str(plain)
+    plain = re.sub(r"\r\n", "\n", plain)
+    snippet = re.sub(r"\s+", " ", plain).strip()[:400]
+    return MailInfo(
+        uid=str(uid),
+        sender=sender,
+        sender_name=sender_name,
+        subject=subject,
+        date_str=date_str,
+        snippet=snippet,
+        body_text=plain[:8000],
+        flags=flags,
+    )
+
+
+def retry_call(fn, attempts: int = 3, base_delay: float = 0.8):
+    """有限次数重试；失败抛 NetworkError。"""
+    last_exc: Exception | None = None
+    for i in range(max(1, attempts)):
+        try:
+            return fn()
+        except NETWORK_EXCEPTIONS as exc:
+            last_exc = exc
+            if i < attempts - 1:
+                time.sleep(base_delay * (i + 1))
+    raise NetworkError(f"网络或服务器异常：{last_exc}") from last_exc
+
+
+class IMAPSession:
+    """一次连接一个账号；所有操作带有限重试。"""
+
+    def __init__(self, account: dict, settings: dict):
+        self.account = account
+        self.timeout = int(settings.get("network_timeout", 12))
+        self.max_retries = int(settings.get("max_retries", 2)) + 1
+        self.conn: imaplib.IMAP4_SSL | None = None
+        self.folders: dict[str, str] = {}  # 解码名 -> 原始名
+
+    def __enter__(self) -> "IMAPSession":
+        self.connect()
+        return self
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        self.close()
+
+    def connect(self) -> None:
+        host = self.account["host"]
+        port = int(self.account.get("port", 993))
+        username = self.account["username"]
+        auth_code = self.account["auth_code"]
+
+        def _open():
+            if self.account.get("use_ssl", True):
+                conn = imaplib.IMAP4_SSL(host, port, timeout=self.timeout)
+            else:
+                conn = imaplib.IMAP4(host, port, timeout=self.timeout)
+            try:
+                conn.login(username, auth_code)
+            except Exception:
+                try:
+                    conn.logout()
+                except Exception:
+                    pass
+                raise
+            return conn
+
+        self.conn = retry_call(_open, self.max_retries)
+        # QQ 邮箱 IMAP 需要客户端 ID，否则可能返回 Unsafe Login
+        if self.account.get("provider") == "QQ":
+            try:
+                self.conn._simple_command("ID", '("name" "MailGuard" "version" "1.0.0")')
+            except Exception:
+                pass
+        self.refresh_folders()
+
+    def close(self) -> None:
+        if self.conn is not None:
+            try:
+                self.conn.logout()
+            except Exception:
+                pass
+            self.conn = None
+
+    def _cmd(self, fn, *args, **kwargs):
+        if self.conn is None:
+            raise NetworkError("IMAP 未连接")
+        return retry_call(lambda: fn(*args, **kwargs), self.max_retries)
+
+    def refresh_folders(self) -> dict[str, str]:
+        status, data = self._cmd(self.conn.list, "", "*")
+        if status != "OK":
+            raise NetworkError(f"读取文件夹列表失败：{status}")
+        mapping: dict[str, str] = {}
+        for raw in data or []:
+            parsed = parse_list_line(raw if isinstance(raw, bytes) else str(raw).encode("utf-8"))
+            if parsed:
+                name, flags = parsed
+                if "\\Noselect" in flags:
+                    continue
+                mapping[name] = encode_mutf7(name)
+        self.folders = mapping
+        return mapping
+
+    def ensure_folder(self, name: str) -> str:
+        if name in self.folders:
+            return self.folders[name]
+        raw = encode_mutf7(name)
+        status, _ = self._cmd(self.conn.create, raw)
+        if status != "OK":
+            # 某些服务器创建后需刷新列表才能识别
+            self.refresh_folders()
+            if name in self.folders:
+                return self.folders[name]
+            raise NetworkError(f"创建文件夹【{name}】失败：{status}")
+        self.folders[name] = raw
+        return raw
+
+    def find_junk_folder(self) -> str | None:
+        provider = self.account.get("provider", "")
+        candidates = config.PROVIDERS.get(provider, {}).get("junk_candidates", ())
+        lowered = {name.lower(): name for name in self.folders}
+        for cand in candidates:
+            if cand.lower() in lowered:
+                return self.folders[lowered[cand.lower()]]
+        for cand in config.GENERIC_JUNK_CANDIDATES:
+            if cand.lower() in lowered:
+                return self.folders[lowered[cand.lower()]]
+        return None
+
+    def select(self, folder_name: str) -> int:
+        raw = folder_name if folder_name == "INBOX" else self.folders.get(folder_name, encode_mutf7(folder_name))
+        status, data = self._cmd(self.conn.select, raw, False)
+        if status != "OK":
+            raise NetworkError(f"无法打开文件夹【{folder_name}】：{status}")
+        try:
+            return int(data[0])
+        except (TypeError, ValueError, IndexError):
+            return 0
+
+    def search_uids(self, criterion: str = "ALL") -> list[str]:
+        status, data = self._cmd(self.conn.uid, "SEARCH", None, criterion)
+        if status != "OK":
+            raise NetworkError(f"搜索文件夹失败：{status}")
+        text = b" ".join(d for d in (data or []) if isinstance(d, bytes)).decode("ascii", errors="ignore")
+        return [x for x in text.split() if x.isdigit()]
+
+    def fetch_mail(self, uid: str) -> MailInfo | None:
+        status, data = self._cmd(self.conn.uid, "FETCH", uid, "(BODY.PEEK[] FLAGS)")
+        if status != "OK" or not data:
+            return None
+        flags = ""
+        best = b""
+        for item in data:
+            if isinstance(item, tuple) and len(item) >= 2:
+                meta = item[0] if isinstance(item[0], bytes) else b""
+                payload = item[1] if isinstance(item[1], bytes) else b""
+                if b"FLAGS" in meta and not flags:
+                    m = re.search(rb"FLAGS\s*\(([^)]*)\)", meta)
+                    if m:
+                        flags = m.group(1).decode("ascii", errors="ignore")
+                if len(payload) > len(best):
+                    best = payload
+            elif isinstance(item, bytes) and len(item) > len(best) and b"\n" in item:
+                best = item
+        if not best:
+            return None
+        return parse_message(best, uid, flags)
+
+    def move_uid(self, uid: str, dest_raw: str) -> None:
+        """优先 UID MOVE；不支持则 COPY + \\Deleted + EXPUNGE。"""
+        try:
+            status, _ = self.conn.uid("MOVE", uid, dest_raw)
+            if status == "OK":
+                return
+        except Exception:
+            # 服务器不支持 MOVE 或连接出错，交由带重试的 COPY 分支处理
+            pass
+        status, _ = self._cmd(self.conn.uid, "COPY", uid, dest_raw)
+        if status != "OK":
+            raise NetworkError(f"复制邮件失败：{status}")
+        self.delete_uid(uid)
+
+    def delete_uid(self, uid: str) -> None:
+        status, _ = self._cmd(self.conn.uid, "STORE", uid, "+FLAGS", r"(\Deleted)")
+        if status != "OK":
+            raise NetworkError(f"标记删除失败：{status}")
+        status, _ = self._cmd(self.conn.expunge)
+        if status != "OK":
+            raise NetworkError(f"永久删除失败：{status}")

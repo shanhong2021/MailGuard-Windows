@@ -1,0 +1,261 @@
+# -*- coding: utf-8 -*-
+"""离线单元测试：编码、解析、分类优先级、持久化、引擎容错。"""
+from __future__ import annotations
+
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from mail_guard import config
+from mail_guard.classifier import classify_inbox, verify_keyword_hits
+from mail_guard.engine import Engine
+from mail_guard.imap_client import NetworkError, decode_mutf7, encode_mutf7, parse_list_line, parse_message
+from mail_guard.storage import Storage
+
+
+def build_raw_mail(sender: str, subject: str, body: str, charset: str = "utf-8") -> bytes:
+    from email.header import Header
+    from email.mime.text import MIMEText
+    msg = MIMEText(body, "plain", charset)
+    display = "Test User" if charset.lower().startswith("iso-2022-jp") else "测试用户"
+    msg["From"] = f"{Header(display, charset).encode()} <{sender}>"
+    msg["To"] = "me@example.com"
+    msg["Subject"] = Header(subject, charset)
+    msg["Date"] = "Sat, 26 Dec 2026 10:00:00 +0900"
+    return msg.as_bytes()
+
+
+class TestMUTF7(unittest.TestCase):
+    def test_chinese_folder_roundtrip(self):
+        for name in ("验证码箱", "灰箱", "&特殊", "[Gmail]/Spam", "迷惑メール", "INBOX"):
+            enc = encode_mutf7(name)
+            self.assertTrue(all(ord(c) < 128 for c in enc))
+            self.assertEqual(decode_mutf7(enc), name)
+
+    def test_parse_list_line(self):
+        line = b'(\\HasNoChildren) "/" "&XfJSIJZk-"'
+        parsed = parse_list_line(line)
+        self.assertIsNotNone(parsed)
+        self.assertEqual(parsed[0], "已删除")
+        line2 = ('(\\HasNoChildren) "/" "' + encode_mutf7("验证码箱") + '"').encode("ascii")
+        self.assertEqual(parse_list_line(line2)[0], "验证码箱")
+
+
+class TestParseMessage(unittest.TestCase):
+    def test_japanese_subject_and_body(self):
+        raw = build_raw_mail("info@example.jp", "認証コードのお知らせ", "あなたの認証番号は 123456 です。", "iso-2022-jp")
+        mail = parse_message(raw, "42")
+        self.assertEqual(mail.uid, "42")
+        self.assertEqual(mail.sender, "info@example.jp")
+        self.assertIn("認証コード", mail.subject)
+        self.assertIn("認証番号", mail.body_text)
+
+    def test_chinese_subject(self):
+        raw = build_raw_mail("no-reply@qq.com", "您的验证码", "验证码为 888888", "utf-8")
+        mail = parse_message(raw, "7")
+        self.assertEqual(mail.subject, "您的验证码")
+        self.assertEqual(verify_keyword_hits(mail), ["验证码"])
+
+
+class TestClassifier(unittest.TestCase):
+    def test_keyword_priority_and_manual_override(self):
+        mail = parse_message(build_raw_mail("a@x.com", "Your verify code", "123456"), "1")
+        self.assertEqual(classify_inbox(mail, {})[0], config.CAT_CODE)
+        # 人工白名单优先于自动验证码识别
+        self.assertEqual(classify_inbox(mail, {"a@x.com": config.CAT_WHITE})[0], config.CAT_WHITE)
+        # 人工码名单最高
+        self.assertEqual(classify_inbox(mail, {"a@x.com": config.CAT_CODE})[0], config.CAT_CODE)
+
+    def test_default_grey_and_blacklist(self):
+        mail = parse_message(build_raw_mail("news@x.com", "Weekly digest", "hello"), "2")
+        self.assertEqual(classify_inbox(mail, {})[0], config.CAT_GREY)
+        self.assertEqual(classify_inbox(mail, {"news@x.com": config.CAT_BLACK})[0], config.CAT_BLACK)
+        self.assertEqual(classify_inbox(mail, {"news@x.com": config.CAT_GREY})[0], config.CAT_GREY)
+
+    def test_all_keywords(self):
+        for kw in config.VERIFY_KEYWORDS:
+            mail = parse_message(build_raw_mail("a@x.com", f"Hello {kw}", ""), "3")
+            self.assertIn(kw, verify_keyword_hits(mail), kw)
+
+
+class TestStorage(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mailguard_test_")
+        self.s = Storage(self.tmp)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_accounts_and_rules_persistence(self):
+        a1 = self.s.add_account({"provider": "QQ", "username": "q1@qq.com", "auth_code": "code1"})
+        a2 = self.s.add_account({"provider": "QQ", "username": "q2@qq.com", "auth_code": "code2"})
+        self.assertEqual(a1["alias"], "QQ-账号1")
+        self.assertEqual(a2["alias"], "QQ-账号2")
+        self.assertEqual(len(self.s.get_accounts()), 2)
+        self.s.set_rule("A@X.COM", "white")
+        self.assertEqual(self.s.get_rule("a@x.com"), "white")
+        self.assertEqual(self.s.set_rule("a@x.com", "black"), "white")
+        s2 = Storage(self.tmp)
+        self.assertEqual(s2.get_rule("a@x.com"), "black")
+        self.assertEqual(len(s2.get_accounts()), 2)
+
+    def test_backup_export_import(self):
+        self.s.set_rule("a@x.com", "code")
+        self.s.set_rule("b@x.com", "white")
+        self.s.set_rule("c@x.com", "grey")
+        backup = self.s.export_lists()
+        self.assertEqual(backup["lists"]["code"], ["a@x.com"])
+        self.assertEqual(backup["lists"]["white"], ["b@x.com"])
+        self.s.set_rule("a@x.com", "black")
+        self.s.import_lists(backup, "merge")
+        self.assertEqual(self.s.get_rule("a@x.com"), "code")
+        self.s.import_lists(backup, "replace")
+        self.assertEqual(self.s.get_rules(), {"a@x.com": "code", "b@x.com": "white", "c@x.com": "grey"})
+
+    def test_uid_tracking(self):
+        self.assertFalse(self.s.is_uid_processed("acc1", "INBOX", "100"))
+        self.s.mark_uid_processed("acc1", "INBOX", "100")
+        self.assertTrue(self.s.is_uid_processed("acc1", "INBOX", "100"))
+        self.assertFalse(self.s.is_uid_processed("acc2", "INBOX", "100"))
+        self.s.unmark_uid_processed("acc1", "INBOX", "100")
+        self.assertFalse(self.s.is_uid_processed("acc1", "INBOX", "100"))
+
+
+class FakeSession:
+    """模拟 IMAP 会话，用于验证引擎行为与网络失败保护。"""
+    def __init__(self, account, settings):
+        self.account = account
+        self.folders = {"INBOX": "INBOX", "[Gmail]/Spam": "[Gmail]/Spam"}
+        self.data = {
+            "INBOX": [
+                ("1", build_raw_mail("code@x.com", "您的验证码", "123456")),
+                ("2", build_raw_mail("vip@x.com", "Important", "hello")),
+                ("3", build_raw_mail("spam@x.com", "Buy now", "hello")),
+                ("4", build_raw_mail("other@x.com", "News", "hello")),
+            ],
+            "验证码箱": [],
+            "灰箱": [],
+            "[Gmail]/Spam": [],
+        }
+        self.moves: list[tuple[str, str, str]] = []
+        self.fail_on_move = False
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        return False
+
+    def ensure_folder(self, name):
+        if name not in self.folders:
+            self.folders[name] = encode_mutf7(name)
+            self.data[name] = []
+        return self.folders[name]
+
+    def find_junk_folder(self):
+        return self.folders.get("[Gmail]/Spam")
+
+    def select(self, name):
+        self.current = name
+        return len(self.data.get(name, []))
+
+    def search_uids(self, criterion="ALL"):
+        return [uid for uid, _ in self.data.get(self.current, [])]
+
+    def fetch_mail(self, uid):
+        for u, raw in self.data.get(self.current, []):
+            if u == uid:
+                return parse_message(raw, uid)
+        return None
+
+    def move_uid(self, uid, dest_raw):
+        if self.fail_on_move:
+            raise NetworkError("模拟网络中断")
+        dest = next((k for k, v in self.folders.items() if v == dest_raw), dest_raw)
+        item = next(((u, raw) for u, raw in self.data[self.current] if u == uid), None)
+        if item:
+            self.data[self.current].remove(item)
+            self.data.setdefault(dest, []).append(item)
+            self.moves.append((self.current, uid, dest))
+
+    def delete_uid(self, uid):
+        self.data[self.current] = [(u, r) for u, r in self.data[self.current] if u != uid]
+
+
+class TestEngine(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mailguard_eng_")
+        self.s = Storage(self.tmp)
+        self.acc = self.s.add_account({"provider": "Gmail", "username": "me@gmail.com", "auth_code": "app"})
+        self.logs = []
+        self.panels = {}
+        self.engine = Engine(
+            self.s,
+            lambda lvl, label, msg: self.logs.append((lvl, label, msg)),
+            lambda a, b, txt: None,
+            lambda aid, st: None,
+            lambda data: self.panels.update(data),
+        )
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def test_scan_and_idempotency(self):
+        orig = __import__("mail_guard.engine", fromlist=["IMAPSession"]).IMAPSession
+        sess = FakeSession(self.acc, {})
+        self.s.set_rule("vip@x.com", config.CAT_WHITE)
+        self.s.set_rule("spam@x.com", config.CAT_BLACK)
+        __import__("mail_guard.engine", fromlist=["IMAPSession"]).IMAPSession = lambda a, s: sess
+        try:
+            self.engine.scan_account(self.acc)
+            self.assertEqual(len(sess.moves), 3)  # code, black, grey; white stays
+            self.assertEqual(len(sess.data["验证码箱"]), 1)
+            self.assertEqual(len(sess.data["灰箱"]), 1)
+            self.assertEqual(len(sess.data["[Gmail]/Spam"]), 1)
+            self.assertEqual(len(sess.data["INBOX"]), 1)  # white remains
+            # 二次扫描不重复处理
+            self.engine.scan_account(self.acc)
+            self.assertEqual(len(sess.moves), 3)
+        finally:
+            __import__("mail_guard.engine", fromlist=["IMAPSession"]).IMAPSession = orig
+
+    def test_manual_network_failure_no_rule_change(self):
+        mod = __import__("mail_guard.engine", fromlist=["IMAPSession"])
+        orig = mod.IMAPSession
+        sess = FakeSession(self.acc, {})
+        sess.fail_on_move = True
+        mod.IMAPSession = lambda a, s: sess
+        try:
+            item = {"account_id": self.acc["id"], "folder": "INBOX", "uid": "1", "sender": "code@x.com", "panel": "white"}
+            ok = self.engine.manual_action(item, config.CAT_WHITE)
+            self.assertFalse(ok)
+            self.assertIsNone(self.s.get_rule("code@x.com"))
+            self.assertTrue(any(lvl == "error" for lvl, _, _ in self.logs))
+        finally:
+            mod.IMAPSession = orig
+
+    def test_manual_from_junk_removes_black_then_overrides(self):
+        mod = __import__("mail_guard.engine", fromlist=["IMAPSession"])
+        orig = mod.IMAPSession
+        sess = FakeSession(self.acc, {})
+        sess.data["INBOX"].pop(0)
+        sess.data["[Gmail]/Spam"].append(("99", build_raw_mail("spam@x.com", "Hi", "body")))
+        mod.IMAPSession = lambda a, s: sess
+        self.s.set_rule("spam@x.com", config.CAT_BLACK)
+        try:
+            item = {"account_id": self.acc["id"], "folder": "[Gmail]/Spam", "uid": "99",
+                    "sender": "spam@x.com", "panel": "junk"}
+            ok = self.engine.manual_action(item, config.CAT_WHITE)
+            self.assertTrue(ok)
+            self.assertEqual(self.s.get_rule("spam@x.com"), config.CAT_WHITE)
+            self.assertEqual(len(sess.data["INBOX"]), 4)
+        finally:
+            mod.IMAPSession = orig
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

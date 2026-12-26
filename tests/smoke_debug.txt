@@ -1,0 +1,14 @@
+﻿python.exe : Windows fatal exception: access violation
+所在位置 行:672 字符: 134
++ ... offscreen"; & "D:\Python313\python.exe" -X faulthandler "C:\Users\hon ...
++                 ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    + CategoryInfo          : NotSpecified: (Windows fatal e...ccess violation 
+   :String) [], RemoteException
+    + FullyQualifiedErrorId : NativeCommandError
+ 
+
+Current thread 0x000069e4 (most recent call first):
+  File "C:\Users\hong\WorkBuddy\2026-12-26-16-46-19\tests\smoke_ui.py", line 
+19 in main
+  File "C:\Users\hong\WorkBuddy\2026-12-26-16-46-19\tests\smoke_ui.py", line 
+47 in <module>

@@ -1,0 +1,1205 @@
+# -*- coding: utf-8 -*-
+"""Tkinter 桌面界面：现代简约四面板、账号状态栏、名单/账号管理、日志与预览。"""
+from __future__ import annotations
+
+import json
+import os
+import queue
+import sys
+import threading
+import tkinter as tk
+import webbrowser
+from datetime import datetime
+from tkinter import colorchooser, filedialog, messagebox, ttk
+
+from . import config
+from .engine import Engine
+
+try:
+    import qrcode
+    from PIL import Image, ImageTk
+except Exception:
+    qrcode = None
+    Image = None
+    ImageTk = None
+
+PANEL_BUTTONS = {
+    config.PANEL_CODE: (config.CAT_WHITE, config.CAT_GREY, config.CAT_BLACK),
+    config.PANEL_WHITE: (config.CAT_GREY, config.CAT_BLACK, config.CAT_CODE),
+    config.PANEL_GREY: (config.CAT_WHITE, config.CAT_BLACK, config.CAT_CODE),
+    config.PANEL_JUNK: (config.CAT_WHITE, config.CAT_GREY, config.CAT_CODE),
+}
+
+CAT_STYLE = {
+    config.CAT_CODE: ("#4F46E5", "#EEF2FF"),
+    config.CAT_WHITE: ("#0D9488", "#E6F7F4"),
+    config.CAT_GREY: ("#B45309", "#FEF3C7"),
+    config.CAT_BLACK: ("#DC2626", "#FEE2E2"),
+}
+
+BG = "#F3F6FB"
+CARD = "#FFFFFF"
+BORDER = "#E2E8F0"
+TEXT = "#1F2937"
+MUTED = "#64748B"
+PRIMARY = "#2563EB"
+FONT = ("Microsoft YaHei UI", 10)
+FONT_B = ("Microsoft YaHei UI", 10, "bold")
+FONT_TITLE = ("Microsoft YaHei UI", 15, "bold")
+
+
+def fetch_android_release() -> tuple[str, str] | None:
+    """读取安卓版 GitHub 最新 Release，返回 (版本号, APK 直链)。失败返回 None。"""
+    import urllib.request
+    try:
+        req = urllib.request.Request(config.ANDROID_RELEASE_API, headers={"User-Agent": config.APP_NAME})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            data = json.loads(resp.read().decode("utf-8"))
+        tag = str(data.get("tag_name") or "").strip()
+        assets = data.get("assets") or []
+        apk_url = ""
+        for asset in assets:
+            if asset.get("name") == config.ANDROID_APK_ASSET:
+                apk_url = asset.get("browser_download_url", "")
+                break
+        if not apk_url:
+            for asset in assets:
+                if str(asset.get("name", "")).lower().endswith(".apk"):
+                    apk_url = asset.get("browser_download_url", "")
+                    break
+        if not apk_url:
+            apk_url = data.get("html_url") or config.ANDROID_DOWNLOAD_URL
+        return (tag, apk_url) if tag else None
+    except Exception:
+        return None
+
+
+def icon_file() -> str:
+    base = getattr(sys, "_MEIPASS", os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return os.path.join(base, "MailGuard.ico")
+
+
+def chip_style(provider: str, shade: int) -> tuple[str, str]:
+    preset = config.PROVIDERS.get(provider, config.PROVIDERS["QQ"])
+    return preset["color"], preset["bg_shades"][shade % len(preset["bg_shades"])]
+
+
+class RoundedButton(tk.Canvas):
+    """圆角扁平按钮（Canvas 绘制，无第三方依赖）。"""
+
+    def __init__(self, master, text: str, command=None, width: int = 110, height: int = 34,
+                 fg: str = "#273449", bg: str = "#FFFFFF", hover: str | None = None,
+                 border: str = "#D7DFEC", bold: bool = False, radius: int = 9, font_size: int = 10):
+        super().__init__(master, width=width, height=height, bg=master["bg"],
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self._text = text
+        self._cmd = command
+        self._fg, self._bg = fg, bg
+        self._hover = hover or bg
+        self._border = border
+        self._radius = radius
+        self._font = ("Microsoft YaHei UI", font_size, "bold" if bold else "normal")
+        self._enabled = True
+        self._draw()
+        self.bind("<Enter>", lambda _=None: self._on_hover(True))
+        self.bind("<Leave>", lambda _=None: self._on_hover(False))
+        self.bind("<Button-1>", lambda _=None: self._click())
+
+    def _draw(self, bg: str | None = None):
+        self.delete("all")
+        fill = bg or (self._bg if self._enabled else "#F3F5F9")
+        fg = self._fg if self._enabled else "#A1AAB8"
+        bd = self._border if self._enabled else "#E5E9F0"
+        w, h = int(self["width"]), int(self["height"])
+        r = self._radius
+        self.create_arc((0, 0, 2 * r, 2 * r), start=90, extent=90, fill=fill, outline=bd, width=1)
+        self.create_arc((w - 2 * r, 0, w, 2 * r), start=0, extent=90, fill=fill, outline=bd, width=1)
+        self.create_arc((0, h - 2 * r, 2 * r, h), start=180, extent=90, fill=fill, outline=bd, width=1)
+        self.create_arc((w - 2 * r, h - 2 * r, w, h), start=270, extent=90, fill=fill, outline=bd, width=1)
+        self.create_rectangle((r, 0, w - r, h), fill=fill, outline="")
+        self.create_rectangle((0, r, w, h - r), fill=fill, outline="")
+        self.create_line((r, 0, w - r, 0), fill=bd)
+        self.create_line((r, h, w - r, h), fill=bd)
+        self.create_line((0, r, 0, h - r), fill=bd)
+        self.create_line((w, r, w, h - r), fill=bd)
+        self.create_text((w / 2, h / 2), text=self._text, fill=fg, font=self._font)
+
+    def _on_hover(self, entering: bool):
+        if self._enabled:
+            self._draw(self._hover if entering else None)
+
+    def _click(self):
+        if self._enabled and self._cmd:
+            self._cmd()
+
+    def set_text(self, text: str):
+        self._text = text
+        self._draw()
+
+    def set_enabled(self, enabled: bool):
+        self._enabled = enabled
+        self.configure(cursor="hand2" if enabled else "arrow")
+        self._draw()
+
+    def set_colors(self, fg: str = None, bg: str = None, hover: str = None, border: str = None):
+        if fg:
+            self._fg = fg
+        if bg:
+            self._bg = bg
+        if hover:
+            self._hover = hover
+        if border:
+            self._border = border
+        self._draw()
+
+
+class MailListView(tk.Canvas):
+    """自绘邮件列表：支持复选框、账号彩色标签、行选中与滚动。"""
+
+    COLS = (36, 168, 220, 0, 130)  # 0 = stretch
+    HEADERS = ("", "邮箱账号", "发件人", "主题", "时间")
+    ROW_H = 38
+    HEAD_H = 34
+
+    def __init__(self, master, on_select=None, on_toggle_check=None):
+        super().__init__(master, bg=CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        self.items: list = []
+        self.selected = -1
+        self.checked: set[int] = set()
+        self.on_select = on_select
+        self.on_toggle_check = on_toggle_check
+        self.scroll = ttk.Scrollbar(master, orient="vertical", command=self.yview)
+        self.configure(yscrollcommand=self.scroll.set)
+        self.pack(side="left", fill="both", expand=True)
+        self.scroll.pack(side="right", fill="y")
+        self.bind("<Configure>", lambda _=None: self.redraw())
+        self.bind("<MouseWheel>", lambda e: self.yview_scroll(-1 * (e.delta // 120), "units"))
+        self.bind("<Button-1>", self._on_click)
+
+    def _col_bounds(self):
+        w = max(self.winfo_width(), 640)
+        widths = list(self.COLS)
+        fixed = sum(x for x in widths if x)
+        widths[3] = max(120, w - fixed - 2)
+        bounds, x = [], 0
+        for cw in widths:
+            bounds.append((x, x + cw))
+            x += cw
+        return bounds
+
+    def set_items(self, items: list):
+        self.items = items
+        self.selected = -1
+        self.checked.clear()
+        self.yview_moveto(0)
+        self.redraw()
+
+    def toggle_all(self, checked: bool):
+        self.checked = set(range(len(self.items))) if checked else set()
+        self.redraw()
+
+    def checked_indices(self) -> list[int]:
+        return sorted(self.checked)
+
+    def _on_click(self, event):
+        y = self.canvasy(event.y)
+        if y < self.HEAD_H:
+            return
+        row = int((y - self.HEAD_H) // self.ROW_H)
+        if row < 0 or row >= len(self.items):
+            return
+        bounds = self._col_bounds()
+        if bounds[0][0] <= event.x <= bounds[0][1]:
+            if row in self.checked:
+                self.checked.remove(row)
+            else:
+                self.checked.add(row)
+            if self.on_toggle_check:
+                self.on_toggle_check()
+        else:
+            self.selected = row
+            if self.on_select:
+                self.on_select(self.items[row])
+        self.redraw()
+
+    def redraw(self):
+        self.delete("all")
+        w = self.winfo_width()
+        if w < 100:
+            return
+        bounds = self._col_bounds()
+        total_h = self.HEAD_H + len(self.items) * self.ROW_H
+        self.configure(scrollregion=(0, 0, w, total_h))
+        # 表头
+        self.create_rectangle((0, 0, w, self.HEAD_H), fill="#F8FAFD", outline="")
+        self.create_line((0, self.HEAD_H, w, self.HEAD_H), fill=BORDER)
+        for i, title in enumerate(self.HEADERS):
+            if title:
+                self.create_text((bounds[i][0] + 10, self.HEAD_H / 2), anchor="w", text=title,
+                                 fill=MUTED, font=FONT_B)
+
+        for row, it in enumerate(self.items):
+            y0 = self.HEAD_H + row * self.ROW_H
+            y1 = y0 + self.ROW_H
+            fg, bg = chip_style(it.provider, it.shade)
+            row_bg = "#EAF2FF" if row == self.selected else ("#FFFFFF" if row % 2 == 0 else "#FAFBFE")
+            self.create_rectangle((0, y0, w, y1), fill=row_bg, outline="")
+            self.create_line((0, y1, w, y1), fill="#F0F3F8")
+            # checkbox
+            cx = (bounds[0][0] + bounds[0][1]) / 2
+            self.create_text((cx, (y0 + y1) / 2), text="☑" if row in self.checked else "☐",
+                             fill=PRIMARY if row in self.checked else "#94A3B8", font=("Segoe UI Symbol", 13))
+            # 账号列：浅色底 + 彩色类型标签 + 账号标识
+            ax0, ax1 = bounds[1]
+            self.create_rectangle((ax0 + 4, y0 + 5, ax1 - 4, y1 - 5), fill=bg, outline="")
+            tag = config.PROVIDERS.get(it.provider, {}).get("tag", it.provider)
+            self.create_rectangle((ax0 + 8, y0 + 9, ax0 + 8 + 10 * len(tag) + 12, y1 - 9),
+                                  fill=fg, outline="")
+            self.create_text((ax0 + 14 + 5 * len(tag), (y0 + y1) / 2), text=tag,
+                             fill="#FFFFFF", font=("Microsoft YaHei UI", 8, "bold"))
+            self.create_text((ax0 + 22 + 10 * len(tag), (y0 + y1) / 2), anchor="w",
+                             text=it.account_label, fill=fg, font=("Microsoft YaHei UI", 9, "bold"))
+            # 发件人 / 主题 / 时间
+            sender = it.sender_name or it.sender
+            self.create_text((bounds[2][0] + 8, (y0 + y1) / 2), anchor="w", text=self._clip(sender, bounds[2][1] - bounds[2][0] - 14, False),
+                             fill=TEXT, font=FONT)
+            self.create_text((bounds[3][0] + 8, (y0 + y1) / 2), anchor="w", text=self._clip(it.subject, bounds[3][1] - bounds[3][0] - 14, False),
+                             fill=TEXT, font=FONT)
+            self.create_text((bounds[4][0] + 6, (y0 + y1) / 2), anchor="w", text=it.date_str[:16],
+                             fill=MUTED, font=("Microsoft YaHei UI", 9))
+
+    @staticmethod
+    def _clip(text: str, max_px: int, _unused) -> str:
+        text = str(text or "")
+        limit = max(6, int(max_px / 9))
+        return text if len(text) <= limit else text[:limit - 1] + "…"
+
+
+class Worker(threading.Thread):
+    def __init__(self, engine: Engine, emit):
+        super().__init__(daemon=True)
+        self.engine = engine
+        self.emit = emit
+        self._queue: queue.Queue = queue.Queue()
+        self._stop_flag = False
+
+    def submit(self, task: tuple):
+        self._queue.put(task)
+
+    def stop(self):
+        self._stop_flag = True
+        self._queue.put(("stop",))
+
+    def run(self):
+        while not self._stop_flag:
+            try:
+                task = self._queue.get(timeout=0.3)
+            except queue.Empty:
+                continue
+            kind = task[0]
+            if kind == "stop":
+                break
+            self.emit("busy", True)
+            try:
+                if kind in ("startup", "refresh", "auto_refresh"):
+                    self.engine.scan_all_and_load()
+                elif kind == "scan_account":
+                    self.engine.rescan_account(task[1])
+                elif kind == "panels_only":
+                    self.engine.load_panels()
+                elif kind == "manual":
+                    item, target = task[1], task[2]
+                    ok = self.engine.manual_action(item, target)
+                    self.engine.load_panels()
+                    self.emit("action_done", (ok, f"加入{config.CATEGORY_SHORT[target]}"))
+                elif kind == "delete":
+                    n = self.engine.delete_selected(task[1])
+                    self.engine.load_panels()
+                    self.emit("action_done", (True, f"已永久清除 {n} 封邮件"))
+            except Exception as exc:
+                self.emit("log", ("error", "系统", f"后台任务异常：{exc}"))
+            finally:
+                self.emit("busy", False)
+                self._queue.task_done()
+
+
+class App(tk.Tk):
+    def __init__(self, storage):
+        super().__init__()
+        self.storage = storage
+        self.title(f"{config.APP_NAME}  v{config.APP_VERSION}")
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        w = min(1240, max(920, int(sw * 0.94)))
+        h = min(800, max(580, int(sh * 0.92)))
+        self.geometry(f"{w}x{h}")
+        self.minsize(min(900, w), min(540, h))
+        self.configure(bg=BG)
+        try:
+            path = icon_file()
+            if os.path.exists(path):
+                self.iconbitmap(path)
+        except Exception:
+            pass
+
+        self.current_panel = config.PANEL_CODE
+        self.current_items: dict = {p: [] for p in config.PANELS}
+        self.account_filter: str | None = None
+        self.online_status: dict = {}
+        self.active_accounts: list = []
+        self._busy = False
+        self._destroyed = False
+        self._log_lines = 0
+
+        def emit(kind, payload=None):
+            if not self._destroyed:
+                try:
+                    self.after(0, lambda: self._handle_emit(kind, payload))
+                except Exception:
+                    pass
+
+        self.engine = Engine(
+            storage,
+            lambda lvl, label, msg: emit("log", (lvl, label, msg)),
+            lambda cur, tot, txt: emit("progress", (cur, tot, txt)),
+            lambda aid, st: emit("status", (aid, st)),
+            lambda data: emit("panels", data),
+        )
+        self.worker = Worker(self.engine, emit)
+        self._build_ui()
+        self.refresh_account_bar()
+        self.switch_panel(config.PANEL_CODE)
+        self.append_log("info", "系统", "软件已启动，名单与已处理 UID 已从本地加载")
+        if not storage.get_accounts():
+            self.append_log("warn", "系统", "尚未添加邮箱账号，请点击右上角【账号管理】添加（仅使用授权码）")
+        else:
+            self.worker.submit(("startup",))
+        self.worker.start()
+        self._schedule_scan()
+        self._sync_android_release()
+        self.protocol("WM_DELETE_WINDOW", self.on_close)
+
+    def _sync_android_release(self):
+        """后台静默同步安卓最新版本；手机端发新版后电脑版二维码自动跟随更新。"""
+        def _run():
+            info = fetch_android_release()
+            if not info or self._destroyed:
+                return
+            tag, url = info
+            old = self.storage.get_settings().get("android_version", "")
+            if old == tag and self.storage.get_settings().get("android_download_url") == url:
+                return
+            self.storage.set_setting("android_version", tag)
+            self.storage.set_setting("android_download_url", url)
+            if old and old != tag:
+                msg = f"检测到安卓版更新 {old} → {tag}，已自动刷新电脑版下载二维码"
+            else:
+                msg = f"已同步安卓版 {tag} 的最新下载二维码"
+            self.after(0, lambda: self.append_log("info", "系统", msg))
+        threading.Thread(target=_run, daemon=True).start()
+
+    # ---------- 界面构建 ----------
+    def _build_ui(self):
+        # 顶部标题栏
+        header = tk.Frame(self, bg=CARD, height=68)
+        header.pack(fill="x")
+        header.pack_propagate(False)
+        left = tk.Frame(header, bg=CARD)
+        left.pack(side="left", padx=20, pady=10)
+        badge = tk.Label(left, text="✉", bg=PRIMARY, fg="white", font=("Segoe UI Symbol", 16, "bold"),
+                         width=2, height=1)
+        badge.pack(side="left", padx=(0, 10))
+        title_box = tk.Frame(left, bg=CARD)
+        title_box.pack(side="left")
+        tk.Label(title_box, text=config.APP_NAME, bg=CARD, fg="#111827", font=FONT_TITLE).pack(anchor="w")
+        tk.Label(title_box, text="验证码 > 白名单 > 黑名单 > 灰名单  ·  只自动识别验证码  ·  人工操作优先",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w")
+        right = tk.Frame(header, bg=CARD)
+        right.pack(side="right", padx=20)
+        self.btn_refresh = RoundedButton(right, "刷新同步", lambda: self.worker.submit(("refresh",)),
+                                         width=104, fg="white", bg=PRIMARY, hover="#1D4ED8", border=PRIMARY, bold=True)
+        self.btn_refresh.pack(side="left", padx=5)
+        self.btn_rules = RoundedButton(right, "名单管理", self.open_rules_dialog, width=96)
+        self.btn_rules.pack(side="left", padx=5)
+        self.btn_accounts = RoundedButton(right, "账号管理", self.open_account_dialog, width=96)
+        self.btn_accounts.pack(side="left", padx=5)
+        self.btn_android = RoundedButton(right, "安卓版下载", self.open_android_dialog, width=106,
+                                         fg="#7B3FE4", bg="#F2EAFF", hover="#E6D8FF", border="#7B3FE4", bold=True)
+        self.btn_android.pack(side="left", padx=5)
+        self.btn_backup = RoundedButton(right, "备份 / 导入", self.show_backup_menu, width=110)
+        self.btn_backup.pack(side="left", padx=5)
+
+        # 进度条
+        self.progress_row = tk.Frame(self, bg=BG)
+        self.progress_label = tk.Label(self.progress_row, text="", bg=BG, fg=PRIMARY, font=("Microsoft YaHei UI", 9))
+        self.progress_label.pack(side="left", padx=20, pady=(6, 0))
+        self.progress_bar = ttk.Progressbar(self.progress_row, mode="determinate", maximum=100)
+        self.progress_bar.pack(side="left", fill="x", expand=True, padx=(10, 20), pady=(6, 2))
+        self.progress_row.pack_forget()
+
+        # 账号状态栏
+        strip = tk.Frame(self, bg="#FAFBFE", height=48, highlightthickness=1, highlightbackground=BORDER)
+        strip.pack(fill="x")
+        strip.pack_propagate(False)
+        tk.Label(strip, text="账号状态", bg="#FAFBFE", fg=MUTED, font=FONT_B).pack(side="left", padx=(20, 10))
+        self.chip_canvas = tk.Canvas(strip, bg="#FAFBFE", height=40, highlightthickness=0)
+        self.chip_canvas.pack(side="left", fill="both", expand=True, padx=(0, 16))
+        self.chip_frame = tk.Frame(self.chip_canvas, bg="#FAFBFE")
+        self.chip_window = self.chip_canvas.create_window((0, 0), window=self.chip_frame, anchor="nw")
+        self.chip_frame.bind("<Configure>", lambda _=None: self.chip_canvas.configure(
+            scrollregion=self.chip_frame.bbox("all")))
+        self.chip_canvas.bind("<MouseWheel>", lambda e: self.chip_canvas.xview_scroll(-1 * (e.delta // 120), "units"))
+        self.chip_canvas.configure(xscrollcommand=lambda *a: None)
+
+        # 主体
+        body = tk.Frame(self, bg=BG)
+        body.pack(fill="both", expand=True, padx=14, pady=12)
+
+        nav = tk.Frame(body, bg=CARD, width=168, highlightthickness=1, highlightbackground=BORDER)
+        nav.pack(side="left", fill="y", padx=(0, 12))
+        nav.pack_propagate(False)
+        tk.Label(nav, text="分类面板", bg=CARD, fg=MUTED, font=FONT_B).pack(anchor="w", padx=14, pady=(14, 8))
+        self.nav_buttons: dict[str, RoundedButton] = {}
+        for panel in config.PANELS:
+            b = RoundedButton(nav, config.PANEL_TITLES[panel], lambda p=panel: self.switch_panel(p),
+                              width=140, height=38, fg="#4B5563", bg="#FFFFFF", hover="#F0F5FF",
+                              border="#EEF1F7", bold=False)
+            b.pack(padx=12, pady=4)
+            self.nav_buttons[panel] = b
+        tip = tk.Label(
+            nav,
+            text="规则说明\n• 自动仅识别验证码\n• 其余新邮件自动进灰箱\n• 码箱 / 灰箱人工管理\n• 一键清除需二次确认\n• 垃圾箱不支持一键清空",
+            bg="#F8FAFD", fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left", anchor="w",
+        )
+        tip.pack(fill="x", padx=12, pady=(20, 12), ipadx=8, ipady=8)
+
+        right = tk.Frame(body, bg=BG)
+        right.pack(side="left", fill="both", expand=True)
+
+        # 工具栏
+        toolbar = tk.Frame(right, bg=CARD, height=56, highlightthickness=1, highlightbackground=BORDER)
+        toolbar.pack(fill="x", pady=(0, 10))
+        toolbar.pack_propagate(False)
+        self.panel_title = tk.Label(toolbar, text="码箱", bg=CARD, fg="#111827", font=FONT_TITLE)
+        self.panel_title.pack(side="left", padx=(16, 6))
+        self.panel_count = tk.Label(toolbar, text="0 封", bg=CARD, fg=MUTED, font=FONT)
+        self.panel_count.pack(side="left")
+        self.action_buttons: dict[str, RoundedButton] = {}
+        action_frame = tk.Frame(toolbar, bg=CARD)
+        action_frame.pack(side="left", padx=(18, 0))
+        for cat in (config.CAT_WHITE, config.CAT_GREY, config.CAT_BLACK, config.CAT_CODE):
+            fg, bg = CAT_STYLE[cat]
+            b = RoundedButton(action_frame, f"加入{config.CATEGORY_SHORT[cat]}",
+                              lambda c=cat: self.on_manual_action(c), width=86, height=32,
+                              fg=fg, bg=bg, hover="#E2E8F0", border=fg, bold=True, font_size=9)
+            b.pack(side="left", padx=4)
+            self.action_buttons[cat] = b
+        self.var_select_all = tk.BooleanVar(value=False)
+        self.chk_all = tk.Checkbutton(toolbar, text="全选", variable=self.var_select_all,
+                                      command=self.on_select_all, bg=CARD, fg=TEXT, font=FONT,
+                                      activebackground=CARD, bd=0)
+        self.chk_all.pack(side="right", padx=(8, 4))
+        self.btn_clear = RoundedButton(toolbar, "一键清除选中邮件", self.on_delete_selected, width=152, height=32,
+                                       fg="white", bg="#DC2626", hover="#B91C1C", border="#DC2626", bold=True, font_size=9)
+        self.btn_clear.pack(side="right", padx=(4, 16))
+
+        # 邮件列表
+        self.mail_list = MailListView(right, on_select=self.on_row_selected,
+                                      on_toggle_check=self._on_check_changed)
+        self.mail_list.pack(fill="both", expand=True)
+
+        # 预览 + 日志
+        bottom = tk.PanedWindow(right, orient="horizontal", bg=BG, sashwidth=6, sashrelief="flat")
+        bottom.pack(fill="both", expand=True, pady=(10, 0))
+        preview_frame = tk.LabelFrame(bottom, text=" 邮件预览（简短正文） ", bg=CARD, fg="#334155",
+                                      font=FONT_B, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        self.preview = tk.Text(preview_frame, wrap="word", bg=CARD, fg=TEXT, font=FONT,
+                               relief="flat", bd=0, padx=12, pady=8, state="disabled")
+        self.preview.pack(fill="both", expand=True, padx=6, pady=(0, 6))
+        log_frame = tk.LabelFrame(bottom, text=" 运行日志 ", bg=CARD, fg="#334155",
+                                  font=FONT_B, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        self.log_text = tk.Text(log_frame, wrap="word", bg=CARD, fg=TEXT, font=("Microsoft YaHei UI", 9),
+                                relief="flat", bd=0, padx=10, pady=6, state="disabled")
+        self.log_text.tag_configure("info", foreground="#334155")
+        self.log_text.tag_configure("warn", foreground="#B45309")
+        self.log_text.tag_configure("error", foreground="#DC2626")
+        self.log_text.tag_configure("ts", foreground="#94A3B8")
+        self.log_text.pack(fill="both", expand=True, padx=6, pady=(0, 2))
+        log_clear = tk.Button(log_frame, text="清空日志", command=lambda: self._clear_log(),
+                              bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 8), bd=0, cursor="hand2")
+        log_clear.pack(anchor="e", padx=8, pady=(0, 6))
+        bottom.add(preview_frame, stretch="always")
+        bottom.add(log_frame, stretch="always")
+
+        # 底部状态栏
+        self.status_label = tk.Label(self, text="准备就绪", bg="#E8EEF9", fg=MUTED,
+                                     font=("Microsoft YaHei UI", 9), anchor="w")
+        self.status_label.pack(fill="x", side="bottom")
+
+    # ---------- 事件与信号 ----------
+    def _handle_emit(self, kind, payload):
+        if kind == "log":
+            self.append_log(*payload)
+        elif kind == "progress":
+            self.on_progress(*payload)
+        elif kind == "status":
+            self.on_status(*payload)
+        elif kind == "panels":
+            self.on_panels(payload)
+        elif kind == "busy":
+            self.on_busy(payload)
+        elif kind == "action_done":
+            ok, info = payload
+            if ok:
+                self.status_label.config(text=f"操作完成：{info}")
+
+    def on_progress(self, current, total, text):
+        self.progress_row.pack(fill="x")
+        self.progress_label.config(text=text)
+        self.progress_bar["maximum"] = max(1, total)
+        self.progress_bar["value"] = current
+
+    def on_busy(self, busy):
+        self._busy = busy
+        if not busy:
+            self.progress_row.pack_forget()
+            self.refresh_account_bar()
+            self._update_status_message()
+        self.btn_refresh.set_enabled(not busy)
+        self.btn_clear.set_enabled(not busy and self.current_panel in (config.PANEL_CODE, config.PANEL_GREY)
+                                   and len(self.mail_list.checked_indices()) > 0)
+        for b in self.action_buttons.values():
+            b.set_enabled(not busy and self.mail_list.selected >= 0)
+
+    def on_status(self, account_id, state):
+        if self.online_status.get(account_id) != state:
+            self.online_status[account_id] = state
+            self.refresh_account_bar()
+            self._update_status_message()
+
+    def append_log(self, level, account_label, message):
+        ts = datetime.now().strftime("%H:%M:%S")
+        self.log_text.config(state="normal")
+        self.log_text.insert("end", f"{ts} ", "ts")
+        self.log_text.insert("end", f"[{account_label}] {message}\n", level)
+        self.log_text.see("end")
+        self._log_lines += 1
+        if self._log_lines > 600:
+            self.log_text.delete("1.0", "10.0")
+            self._log_lines -= 9
+        self.log_text.config(state="disabled")
+
+    def _clear_log(self):
+        self.log_text.config(state="normal")
+        self.log_text.delete("1.0", "end")
+        self.log_text.config(state="disabled")
+        self._log_lines = 0
+
+    # ---------- 账号状态栏 ----------
+    def refresh_account_bar(self):
+        for w in self.chip_frame.winfo_children():
+            w.destroy()
+        self.active_accounts = self.storage.get_accounts()
+        shades = self.engine.account_shades()
+        self._make_filter_chip("全部账号", None)
+        if not self.active_accounts:
+            tk.Label(self.chip_frame, text="暂无账号 — 请在【账号管理】中添加 QQ / Gmail / Yahoo 日本邮箱（仅授权码）",
+                     bg="#FAFBFE", fg="#94A3B8", font=("Microsoft YaHei UI", 9)).pack(side="left", padx=6)
+        else:
+            for acc in self.active_accounts:
+                self._make_account_chip(acc, shades.get(acc["id"], 0))
+        self.chip_frame.update_idletasks()
+        self.chip_canvas.configure(scrollregion=self.chip_frame.bbox("all"))
+
+    def _make_filter_chip(self, text, account_id):
+        active = self.account_filter == account_id
+        chip = tk.Frame(self.chip_frame, bg="#EAF1FF" if active else "#FFFFFF",
+                        highlightthickness=1, highlightbackground="#B9D0FF" if active else BORDER, padx=10, pady=2)
+        lbl = tk.Label(chip, text=text, bg=chip["bg"], fg=PRIMARY if active else MUTED,
+                       font=("Microsoft YaHei UI", 9, "bold" if active else "normal"), cursor="hand2")
+        lbl.pack(side="left")
+        chip.pack(side="left", padx=4, pady=4)
+        for w in (chip, lbl):
+            w.bind("<Button-1>", lambda _=None, aid=account_id: self.set_account_filter(aid))
+
+    def _make_account_chip(self, acc, shade):
+        fg, bg = chip_style(acc.get("provider", "QQ"), shade)
+        state = self.online_status.get(acc["id"], "offline")
+        if not acc.get("enabled", True):
+            state = "disabled"
+        dot = "#10B981" if state == "online" else ("#94A3B8" if state == "disabled" else "#EF4444")
+        state_text = "在线" if state == "online" else ("已停用" if state == "disabled" else "断开")
+        chip = tk.Frame(self.chip_frame, bg=bg, highlightthickness=1, highlightbackground=fg, padx=8, pady=2)
+        tk.Label(chip, text="●", bg=bg, fg=dot, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(0, 5))
+        tag = config.PROVIDERS.get(acc.get("provider", "QQ"), {}).get("tag", acc["provider"])
+        tk.Label(chip, text=tag, bg=fg, fg="white", font=("Microsoft YaHei UI", 8, "bold"), padx=4).pack(side="left", padx=(0, 6))
+        tk.Label(chip, text=self.engine.account_label(acc), bg=bg, fg=fg,
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(0, 6))
+        tk.Label(chip, text=state_text, bg=bg, fg=dot, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 6))
+        if acc.get("enabled", True):
+            btn = RoundedButton(chip, "重连", lambda aid=acc["id"]: self.worker.submit(("scan_account", aid)),
+                                width=46, height=22, fg="#475569", bg="#FFFFFF", hover="#F1F5F9",
+                                border="#CBD5E1", radius=6, font_size=8)
+            btn.pack(side="left")
+        chip.pack(side="left", padx=4, pady=4)
+        chip.bind("<Button-1>", lambda _=None, aid=acc["id"]: self.set_account_filter(aid))
+
+    def set_account_filter(self, account_id):
+        self.account_filter = None if account_id == self.account_filter else account_id
+        self.refresh_account_bar()
+        self._render_table()
+
+    def _update_status_message(self):
+        accounts = [a for a in self.active_accounts if a.get("enabled", True)]
+        online = sum(1 for a in accounts if self.online_status.get(a["id"]) == "online")
+        self.status_label.config(
+            text=f"账号在线 {online}/{len(accounts)}   ·   数据目录：{self.storage.dir}   ·   名单全局共用，重启不丢"
+        )
+
+    # ---------- 面板 ----------
+    def switch_panel(self, panel):
+        self.current_panel = panel
+        for p, b in self.nav_buttons.items():
+            b.set_colors(fg="#1D4ED8" if p == panel else "#4B5563",
+                         bg="#E5EEFF" if p == panel else "#FFFFFF",
+                         hover="#E5EEFF" if p == panel else "#F0F5FF",
+                         border="#B9D0FF" if p == panel else "#EEF1F7")
+        self.panel_title.config(text=config.PANEL_TITLES[panel])
+        self.var_select_all.set(False)
+        for cat, b in self.action_buttons.items():
+            if cat in PANEL_BUTTONS[panel]:
+                b.pack(side="left", padx=4)
+            else:
+                b.pack_forget()
+        if panel in (config.PANEL_CODE, config.PANEL_GREY):
+            self.btn_clear.pack(side="right", padx=(4, 16))
+        else:
+            self.btn_clear.pack_forget()
+        self._render_table()
+
+    def on_panels(self, data):
+        for p in config.PANELS:
+            self.current_items[p] = data.get(p, [])
+        for p in config.PANELS:
+            label = config.PANEL_TITLES[p]
+            self.nav_buttons[p].set_text(f"{label}    {len(self.current_items[p])}")
+        self._render_table()
+
+    def _visible_items(self):
+        items = self.current_items.get(self.current_panel, [])
+        if self.account_filter:
+            return [it for it in items if it.account_id == self.account_filter]
+        return items
+
+    def _render_table(self):
+        items = self._visible_items()
+        self.panel_count.config(text=f"{len(items)} 封")
+        self.mail_list.set_items(items)
+        self.preview.config(state="normal")
+        self.preview.delete("1.0", "end")
+        self.preview.config(state="disabled")
+        self.var_select_all.set(False)
+        self._refresh_buttons()
+
+    def _refresh_buttons(self):
+        has_sel = self.mail_list.selected >= 0
+        self.btn_clear.set_enabled(not self._busy and self.current_panel in (config.PANEL_CODE, config.PANEL_GREY)
+                                   and len(self.mail_list.checked_indices()) > 0)
+        for b in self.action_buttons.values():
+            b.set_enabled(not self._busy and has_sel)
+
+    def _on_check_changed(self):
+        self.btn_clear.set_enabled(not self._busy and self.current_panel in (config.PANEL_CODE, config.PANEL_GREY)
+                                   and len(self.mail_list.checked_indices()) > 0)
+
+    def on_select_all(self):
+        self.mail_list.toggle_all(self.var_select_all.get())
+        self._on_check_changed()
+
+    def on_row_selected(self, item):
+        fg, bg = chip_style(item.provider, item.shade)
+        self.preview.config(state="normal")
+        self.preview.delete("1.0", "end")
+        self.preview.insert("end", item.subject + "\n", "head")
+        self.preview.insert("end", f"账号：{config.PROVIDERS.get(item.provider, {}).get('tag', item.provider)} {item.account_label}\n", "meta")
+        self.preview.insert("end", f"发件人：{item.sender_name or item.sender} <{item.sender}>\n", "meta")
+        self.preview.insert("end", f"时间：{item.date_str}    文件夹：{item.folder}\n", "meta")
+        self.preview.insert("end", "─" * 46 + "\n", "meta")
+        self.preview.insert("end", item.snippet or "（无正文内容）", "body")
+        self.preview.tag_configure("head", font=("Microsoft YaHei UI", 12, "bold"), foreground="#111827")
+        self.preview.tag_configure("meta", font=("Microsoft YaHei UI", 9), foreground=fg)
+        self.preview.tag_configure("body", font=FONT, foreground=TEXT)
+        self.preview.config(state="disabled")
+        self._refresh_buttons()
+
+    def on_manual_action(self, category):
+        items = self._visible_items()
+        row = self.mail_list.selected
+        if row < 0 or row >= len(items):
+            return
+        it = items[row]
+        if not messagebox.askyesno(
+            "确认人工分类",
+            f"将发件人 {it.sender} 加入【{config.CATEGORY_NAMES[category]}】？\n\n"
+            f"• 覆盖该发件人的全局分类记录（全部账号共用）\n"
+            f"• 当前这封邮件移动到对应文件夹\n"
+            f"• 以后该发件人的新邮件按新分类处理",
+            parent=self,
+        ):
+            return
+        self.worker.submit(("manual", it.to_dict(), category))
+
+    def on_delete_selected(self):
+        if self.current_panel not in (config.PANEL_CODE, config.PANEL_GREY):
+            return
+        items = self._visible_items()
+        chosen = [items[i] for i in self.mail_list.checked_indices()]
+        if not chosen:
+            messagebox.showinfo("提示", "请先勾选要清除的邮件。", parent=self)
+            return
+        accounts = sorted({it.account_label for it in chosen})
+        if not messagebox.askyesno(
+            "⚠️ 永久删除二次确认",
+            f"即将永久删除 {len(chosen)} 封邮件，涉及账号：{', '.join(accounts)}\n\n"
+            "此操作将从服务器永久删除且无法恢复！\n确定要继续吗？",
+            parent=self,
+            icon="warning",
+            default="no",
+        ):
+            return
+        self.worker.submit(("delete", [it.to_dict() for it in chosen]))
+        self.var_select_all.set(False)
+
+    def _schedule_scan(self):
+        interval = max(15, int(self.storage.get_settings().get("scan_interval_sec", 60)))
+        self.after(interval * 1000, self._on_scan_timer)
+        self._scan_interval = interval * 1000
+
+    def _on_scan_timer(self):
+        if not self._busy and [a for a in self.storage.get_accounts() if a.get("enabled", True)]:
+            self.worker.submit(("refresh",))
+        self.after(self._scan_interval, self._on_scan_timer)
+
+    def on_close(self):
+        self._destroyed = True
+        self.worker.stop()
+        self.destroy()
+
+    # ---------- 备份 ----------
+    def show_backup_menu(self):
+        menu = tk.Menu(self, tearoff=0)
+        menu.add_command(label="导出名单 JSON 备份", command=self.export_backup)
+        menu.add_command(label="导入名单 JSON 备份", command=self.import_backup)
+        try:
+            menu.tk_popup(self.btn_backup.winfo_rootx(), self.btn_backup.winfo_rooty() + self.btn_backup.winfo_height())
+        finally:
+            menu.grab_release()
+
+    def export_backup(self):
+        path = filedialog.asksaveasfilename(parent=self, title="导出发件人名单",
+                                            initialfile="mail_lists_backup.json",
+                                            defaultextension=".json", filetypes=[("JSON 文件", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, "w", encoding="utf-8") as f:
+                json.dump(self.storage.export_lists(), f, ensure_ascii=False, indent=2)
+            messagebox.showinfo("导出成功", f"名单备份已保存到：\n{path}", parent=self)
+            self.append_log("info", "系统", f"导出名单备份：{path}")
+        except OSError as exc:
+            messagebox.showerror("导出失败", str(exc), parent=self)
+
+    def import_backup(self):
+        path = filedialog.askopenfilename(parent=self, title="导入发件人名单", filetypes=[("JSON 文件", "*.json")])
+        if not path:
+            return
+        try:
+            with open(path, "r", encoding="utf-8-sig") as f:
+                payload = json.load(f)
+            choice = messagebox.askyesnocancel(
+                "导入方式",
+                "选择导入方式：\n\n【是】合并导入（保留当前名单，同名发件人以备份为准）\n"
+                "【否】全量替换（清空当前名单，仅保留备份内容）",
+                parent=self,
+            )
+            if choice is None:
+                return
+            n = self.storage.import_lists(payload, "merge" if choice else "replace")
+            self.append_log("info", "系统", f"导入名单备份 {n} 条（{'合并' if choice else '全量替换'}）：{path}")
+            messagebox.showinfo("导入成功", f"已导入 {n} 条发件人分类记录。", parent=self)
+        except Exception as exc:
+            messagebox.showerror("导入失败", f"无法导入备份：{exc}", parent=self)
+
+    def open_android_dialog(self):
+        AndroidDownloadDialog(self, self.storage)
+
+    # ---------- 弹窗 ----------
+    def open_account_dialog(self):
+        AccountDialog(self, self.storage)
+        self.online_status.clear()
+        self.refresh_account_bar()
+        self._update_status_message()
+        if [a for a in self.storage.get_accounts() if a.get("enabled", True)]:
+            self.worker.submit(("startup",))
+        self.append_log("info", "系统", "账号配置已更新")
+
+    def open_rules_dialog(self):
+        RulesDialog(self, self.storage)
+        self.worker.submit(("panels_only",))
+        self.append_log("info", "系统", "全局发件人名单已更新")
+
+
+class BaseDialog(tk.Toplevel):
+    def __init__(self, parent, title, width=780, height=540):
+        super().__init__(parent)
+        self.title(title)
+        self.geometry(f"{width}x{height}")
+        self.configure(bg=BG)
+        self.transient(parent)
+        self.grab_set()
+        self.resizable(True, True)
+
+
+class AccountDialog(BaseDialog):
+    def __init__(self, parent, storage):
+        super().__init__(parent, "账号管理（同类型支持多账号并行）")
+        self.storage = storage
+        self.editing_id = None
+        note = tk.Label(self,
+                        text="安全提示：仅填写 QQ 邮箱授权码 / Gmail 应用专用密码 / Yahoo 日本アプリパスワード，"
+                             "严禁填写账号登录密码。账号配置保存在本地 JSON 文件中。",
+                        bg="#EFF6FF", fg="#1E40AF", font=FONT, wraplength=730, justify="left", anchor="w")
+        note.pack(fill="x", padx=16, pady=(14, 8), ipadx=10, ipady=6)
+
+        form = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        form.pack(fill="x", padx=16)
+        self.var_provider = tk.StringVar(value="QQ")
+        self.var_alias = tk.StringVar()
+        self.var_username = tk.StringVar()
+        self.var_auth = tk.StringVar()
+        self.var_enabled = tk.BooleanVar(value=True)
+        labels = [("邮箱类型", "provider"), ("账号标识", "alias"), ("邮箱地址", "username"), ("授权码", "auth")]
+        for idx, (title, key) in enumerate(labels):
+            tk.Label(form, text=title, bg=CARD, fg=TEXT, font=FONT_B).grid(row=idx, column=0, sticky="w", padx=12, pady=7)
+            if key == "provider":
+                cb = ttk.Combobox(form, textvariable=self.var_provider, values=list(config.PROVIDERS.keys()),
+                                  state="readonly", width=40)
+                cb.grid(row=idx, column=1, sticky="w", pady=7)
+                cb.bind("<<ComboboxSelected>>", self.on_provider_changed)
+            elif key == "auth":
+                tk.Entry(form, textvariable=self.var_auth, show="*", width=44, font=FONT).grid(row=idx, column=1, sticky="w", pady=7)
+            elif key == "alias":
+                tk.Entry(form, textvariable=self.var_alias, width=44, font=FONT).grid(row=idx, column=1, sticky="w", pady=7)
+            else:
+                tk.Entry(form, textvariable=self.var_username, width=44, font=FONT).grid(row=idx, column=1, sticky="w", pady=7)
+        self.hint = tk.Label(form, text="", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9), wraplength=240, justify="left")
+        self.hint.grid(row=3, column=2, sticky="w", padx=8)
+        self.on_provider_changed()
+        tk.Checkbutton(form, text="启用此账号", variable=self.var_enabled, bg=CARD, fg=TEXT, font=FONT).grid(
+            row=4, column=1, sticky="w", pady=(2, 10))
+
+        ops = tk.Frame(self, bg=BG)
+        ops.pack(fill="x", padx=16, pady=10)
+        RoundedButton(ops, "添加账号", self.add_account, width=100, fg="white", bg=PRIMARY,
+                      hover="#1D4ED8", border=PRIMARY, bold=True).pack(side="left", padx=4)
+        RoundedButton(ops, "保存修改", self.save_account, width=100).pack(side="left", padx=4)
+
+        table_frame = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        table_frame.pack(fill="both", expand=True, padx=16)
+        cols = ("provider", "alias", "username", "auth", "state")
+        self.tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=7)
+        for c, title, w in zip(cols, ("类型", "账号标识", "邮箱地址", "授权码", "状态"), (110, 140, 260, 120, 70)):
+            self.tree.heading(c, text=title)
+            self.tree.column(c, width=w, anchor="w")
+        sb = ttk.Scrollbar(table_frame, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+        sb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self.load_selected)
+
+        bottom = tk.Frame(self, bg=BG)
+        bottom.pack(fill="x", padx=16, pady=12)
+        RoundedButton(bottom, "启用 / 停用", self.toggle_account, width=110).pack(side="left", padx=4)
+        RoundedButton(bottom, "删除账号", self.delete_account, width=100, fg="white", bg="#DC2626",
+                      hover="#B91C1C", border="#DC2626", bold=True).pack(side="left", padx=4)
+        RoundedButton(bottom, "完成", self.destroy, width=90, fg="white", bg=PRIMARY,
+                      hover="#1D4ED8", border=PRIMARY, bold=True).pack(side="right", padx=4)
+        self.refresh()
+
+    def on_provider_changed(self, _=None):
+        p = config.PROVIDERS.get(self.var_provider.get(), config.PROVIDERS["QQ"])
+        self.hint.config(text=f"{p['name']} · {p['host']} · {p['credential_hint']}")
+
+    def refresh(self):
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        for acc in self.storage.get_accounts():
+            p = config.PROVIDERS.get(acc.get("provider", "QQ"), config.PROVIDERS["QQ"])
+            self.tree.insert("", "end", iid=acc["id"], values=(
+                p["name"], acc.get("alias", ""), acc.get("username", ""),
+                "*" * min(12, len(acc.get("auth_code", ""))),
+                "启用" if acc.get("enabled", True) else "停用"))
+
+    def load_selected(self, _=None):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        self.editing_id = sel[0]
+        acc = self.storage.get_account(self.editing_id)
+        if not acc:
+            return
+        self.var_provider.set(acc.get("provider", "QQ"))
+        self.var_alias.set(acc.get("alias", ""))
+        self.var_username.set(acc.get("username", ""))
+        self.var_auth.set(acc.get("auth_code", ""))
+        self.var_enabled.set(acc.get("enabled", True))
+        self.on_provider_changed()
+
+    def _read_form(self):
+        provider = self.var_provider.get()
+        p = config.PROVIDERS[provider]
+        return {
+            "provider": provider, "alias": self.var_alias.get().strip(),
+            "host": p["host"], "port": p["port"], "use_ssl": p["ssl"],
+            "username": self.var_username.get().strip(), "auth_code": self.var_auth.get().strip(),
+            "enabled": self.var_enabled.get(),
+        }
+
+    def _validate(self, data):
+        if "@" not in data["username"]:
+            messagebox.showwarning("输入有误", "请填写完整的邮箱地址。", parent=self)
+            return False
+        if not data["auth_code"]:
+            messagebox.showwarning("输入有误", "请填写授权码 / 应用专用密码（禁止使用登录密码）。", parent=self)
+            return False
+        return True
+
+    def add_account(self):
+        data = self._read_form()
+        if not self._validate(data):
+            return
+        dup = [a for a in self.storage.get_accounts()
+               if a.get("provider") == data["provider"] and a.get("username", "").lower() == data["username"].lower()]
+        if dup:
+            messagebox.showwarning("重复账号", "该邮箱账号已存在，请直接选中后修改。", parent=self)
+            return
+        self.storage.add_account(data)
+        self.editing_id = None
+        self.var_alias.set("")
+        self.var_username.set("")
+        self.var_auth.set("")
+        self.refresh()
+        messagebox.showinfo("添加成功", f"已添加 {data['username']}，首次同步时将自动创建【验证码箱】【灰箱】。", parent=self)
+
+    def save_account(self):
+        if not self.editing_id:
+            messagebox.showinfo("提示", "请先在下方列表选中要修改的账号。", parent=self)
+            return
+        data = self._read_form()
+        if self._validate(data):
+            self.storage.update_account(self.editing_id, data)
+            self.refresh()
+            messagebox.showinfo("保存成功", "账号信息已保存。", parent=self)
+
+    def toggle_account(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        acc = self.storage.get_account(sel[0])
+        self.storage.update_account(sel[0], {"enabled": not acc.get("enabled", True)})
+        self.refresh()
+
+    def delete_account(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        acc = self.storage.get_account(sel[0])
+        if messagebox.askyesno("删除账号", f"确定删除账号 {acc.get('alias')}（{acc.get('username')}）？\n本地名单与 UID 记录会保留。",
+                               parent=self):
+            self.storage.delete_account(sel[0])
+            self.editing_id = None
+            self.refresh()
+
+
+class RulesDialog(BaseDialog):
+    def __init__(self, parent, storage):
+        super().__init__(parent, "全局发件人名单管理（全部邮箱账号共用）", 760, 540)
+        self.storage = storage
+        top = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        top.pack(fill="x", padx=16, pady=(14, 8))
+        tk.Label(top, text="新增 / 修改发件人", bg=CARD, fg=TEXT, font=FONT_B).grid(row=0, column=0, padx=10, pady=8)
+        self.var_sender = tk.StringVar()
+        tk.Entry(top, textvariable=self.var_sender, width=34, font=FONT).grid(row=0, column=1, pady=8)
+        self.var_cat = tk.StringVar(value=config.CATEGORY_NAMES[config.CAT_WHITE])
+        ttk.Combobox(top, textvariable=self.var_cat, values=[config.CATEGORY_NAMES[c] for c in config.CATEGORIES],
+                     state="readonly", width=10).grid(row=0, column=2, padx=8, pady=8)
+        RoundedButton(top, "添加", self.add_rule, width=76, fg="white", bg=PRIMARY,
+                      hover="#1D4ED8", border=PRIMARY, bold=True).grid(row=0, column=3, pady=8)
+
+        filt = tk.Frame(self, bg=BG)
+        filt.pack(fill="x", padx=16)
+        tk.Label(filt, text="筛选", bg=BG, fg=MUTED, font=FONT).pack(side="left")
+        self.var_filter = tk.StringVar()
+        e = tk.Entry(filt, textvariable=self.var_filter, font=FONT)
+        e.pack(side="left", fill="x", expand=True, padx=8)
+        e.bind("<KeyRelease>", lambda _=None: self.refresh())
+        self.count_label = tk.Label(filt, text="", bg=BG, fg=MUTED, font=FONT)
+        self.count_label.pack(side="right")
+
+        tf = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        tf.pack(fill="both", expand=True, padx=16, pady=6)
+        self.tree = ttk.Treeview(tf, columns=("sender", "cat"), show="headings")
+        self.tree.heading("sender", text="发件人")
+        self.tree.heading("cat", text="分类")
+        self.tree.column("sender", width=520, anchor="w")
+        self.tree.column("cat", width=140, anchor="w")
+        sb = ttk.Scrollbar(tf, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=sb.set)
+        self.tree.pack(side="left", fill="both", expand=True, padx=4, pady=4)
+        sb.pack(side="right", fill="y")
+        self.tree.tag_configure("code", foreground="#4F46E5")
+        self.tree.tag_configure("white", foreground="#0D9488")
+        self.tree.tag_configure("grey", foreground="#B45309")
+        self.tree.tag_configure("black", foreground="#DC2626")
+
+        bot = tk.Frame(self, bg=BG)
+        bot.pack(fill="x", padx=16, pady=12)
+        tk.Label(bot, text="选中后修改分类：", bg=BG, fg=MUTED, font=FONT).pack(side="left")
+        self.var_edit_cat = tk.StringVar(value=config.CATEGORY_NAMES[config.CAT_WHITE])
+        ttk.Combobox(bot, textvariable=self.var_edit_cat,
+                     values=[config.CATEGORY_NAMES[c] for c in config.CATEGORIES],
+                     state="readonly", width=10).pack(side="left", padx=6)
+        RoundedButton(bot, "覆盖分类", self.change_selected, width=86).pack(side="left", padx=4)
+        RoundedButton(bot, "删除记录", self.delete_selected, width=86, fg="white", bg="#DC2626",
+                      hover="#B91C1C", border="#DC2626", bold=True).pack(side="left", padx=4)
+        RoundedButton(bot, "导出 JSON", self.parent().export_backup, width=94).pack(side="left", padx=4)
+        RoundedButton(bot, "导入 JSON", self.parent().import_backup, width=94).pack(side="left", padx=4)
+        RoundedButton(bot, "完成", self.destroy, width=80, fg="white", bg=PRIMARY,
+                      hover="#1D4ED8", border=PRIMARY, bold=True).pack(side="right")
+        self.refresh()
+
+    def refresh(self):
+        for row in self.tree.get_children():
+            self.tree.delete(row)
+        rules = self.storage.get_rules()
+        kw = self.var_filter.get().strip().lower()
+        rows = [(s, c) for s, c in sorted(rules.items())
+                if not kw or kw in s or kw in config.CATEGORY_NAMES.get(c, "")]
+        self.count_label.config(text=f"共 {len(rules)} 条记录")
+        for sender, cat in rows:
+            self.tree.insert("", "end", iid=sender, values=(sender, config.CATEGORY_NAMES.get(cat, "灰箱")),
+                             tags=(cat,))
+
+    def add_rule(self):
+        sender = self.var_sender.get().strip().lower()
+        if not sender:
+            messagebox.showwarning("输入有误", "请输入发件人邮箱地址。", parent=self)
+            return
+        cat = next((c for c, n in config.CATEGORY_NAMES.items() if n == self.var_cat.get()), config.CAT_WHITE)
+        old = self.storage.get_rule(sender)
+        if old and old != cat:
+            if not messagebox.askyesno("重复发件人校验",
+                                       f"发件人 {sender} 已存在于【{config.CATEGORY_NAMES[old]}】。\n"
+                                       f"是否覆盖为【{config.CATEGORY_NAMES[cat]}】？", parent=self):
+                return
+        self.storage.set_rule(sender, cat)
+        self.var_sender.set("")
+        self.refresh()
+
+    def change_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            messagebox.showinfo("提示", "请先选中一条记录。", parent=self)
+            return
+        cat = next((c for c, n in config.CATEGORY_NAMES.items() if n == self.var_edit_cat.get()), None)
+        if cat:
+            self.storage.set_rule(sel[0], cat)
+            self.refresh()
+
+    def delete_selected(self):
+        sel = self.tree.selection()
+        if not sel:
+            return
+        if messagebox.askyesno("删除记录", f"确定删除发件人 {sel[0]} 的分类记录？", parent=self):
+            self.storage.remove_rule(sel[0])
+            self.refresh()
+
+
+class AndroidDownloadDialog(BaseDialog):
+    """显示安卓版独立下载二维码（安卓版与 Windows 版分开发布）。"""
+
+    def __init__(self, parent, storage):
+        super().__init__(parent, "安卓版下载二维码", 440, 520)
+        self.storage = storage
+        self._photo = None
+        url = storage.get_settings().get("android_download_url", config.ANDROID_DOWNLOAD_URL)
+        tk.Label(self, text="扫码下载安卓版", bg=BG, fg="#111827",
+                 font=("Microsoft YaHei UI", 14, "bold")).pack(pady=(16, 4))
+        tk.Label(self, text="安卓版与 Windows 版分开发布，扫码后在手机浏览器打开下载。",
+                 bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack()
+        ver = storage.get_settings().get("android_version", "")
+        self.version_label = tk.Label(self, text=f"当前已同步安卓版：{ver}" if ver else "正在同步安卓最新版本…",
+                                      bg=BG, fg="#4F46E5", font=("Microsoft YaHei UI", 9, "bold"))
+        self.version_label.pack()
+        self.qr_label = tk.Label(self, bg="white", width=280, height=280,
+                                 highlightthickness=1, highlightbackground=BORDER)
+        self.qr_label.pack(pady=10)
+        tk.Label(self, text="下载地址（安卓发新版后自动同步，也可手动修改）", bg=BG, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack()
+        self.var_url = tk.StringVar(value=url)
+        tk.Entry(self, textvariable=self.var_url, font=FONT, width=48).pack(padx=20, pady=6)
+        btn_row = tk.Frame(self, bg=BG)
+        btn_row.pack(pady=8)
+        RoundedButton(btn_row, "检查安卓更新", self.check_update, width=116,
+                      fg="#4F46E5", bg="#EEF2FF", hover="#E0E7FF", border="#4F46E5", bold=True).pack(side="left", padx=4)
+        RoundedButton(btn_row, "刷新二维码", self.refresh_qr, width=96).pack(side="left", padx=4)
+        RoundedButton(btn_row, "打开下载页", self.open_link, width=96,
+                      fg="#7B3FE4", bg="#F2EAFF", hover="#E6D8FF", border="#7B3FE4", bold=True).pack(side="left", padx=4)
+        RoundedButton(btn_row, "关闭", self.destroy, width=64, fg="white", bg=PRIMARY,
+                      hover="#1D4ED8", border=PRIMARY, bold=True).pack(side="left", padx=4)
+        self.refresh_qr(save=False)
+        threading.Thread(target=self._fetch_latest, daemon=True).start()
+
+    def check_update(self):
+        threading.Thread(target=lambda: self._fetch_latest(True), daemon=True).start()
+
+    def _fetch_latest(self, show_toast=False):
+        info = fetch_android_release()
+        if not info:
+            if show_toast:
+                self.after(0, lambda: messagebox.showinfo("检查更新", "暂时无法连接更新服务器，二维码仍指向当前版本。", parent=self))
+            return
+        tag, url = info
+        old = self.storage.get_settings().get("android_version", "")
+        self.storage.set_setting("android_version", tag)
+        self.storage.set_setting("android_download_url", url)
+        def _apply():
+            self.var_url.set(url)
+            self.refresh_qr(save=False)
+            self.version_label.config(text=f"当前已同步安卓版：{tag}")
+            if show_toast:
+                messagebox.showinfo("检查更新", f"已是最新安卓版 {tag}，二维码已同步。", parent=self)
+        self.after(0, _apply)
+
+    def refresh_qr(self, save: bool = True):
+        url = self.var_url.get().strip()
+        if not url:
+            return
+        if save:
+            self.storage.set_setting("android_download_url", url)
+        if qrcode is None:
+            self.qr_label.config(text="缺少二维码依赖")
+            return
+        qr = qrcode.QRCode(version=None, error_correction=qrcode.constants.ERROR_CORRECT_M,
+                           box_size=8, border=2)
+        qr.add_data(url)
+        qr.make(fit=True)
+        img = qr.make_image(fill_color="#1E3A8A", back_color="white").convert("RGB")
+        img = img.resize((260, 260), Image.Resampling.LANCZOS)
+        self._photo = ImageTk.PhotoImage(img)
+        self.qr_label.config(image=self._photo, text="")
+
+    def open_link(self):
+        url = self.var_url.get().strip()
+        if url:
+            self.storage.set_setting("android_download_url", url)
+            webbrowser.open(url)

@@ -6,7 +6,7 @@ import os
 import sys
 
 APP_NAME = "邮件四分类管家"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.1.0"
 
 # 安卓版与 Windows 版分开发布；Windows 端展示该地址的下载二维码
 ANDROID_DOWNLOAD_URL = "https://github.com/shanhong2021/MailGuard-Android/releases/latest/download/MailGuard-Android.apk"
@@ -96,7 +96,8 @@ PROVIDERS = {
         "host": "imap.mail.yahoo.co.jp",
         "port": 993,
         "ssl": True,
-        "credential_hint": "雅虎アプリパスワード（非登录密码）",
+        # Yahoo! JAPAN 没有 yahoo.com 那种应用专用密码，IMAP 使用 Yahoo! JAPAN ID 登录密码
+        "credential_hint": "Yahoo! JAPAN ID 登录密码（非应用专用密码）",
         "color": "#7B3FE4",
         "bg_shades": ("#F2EAFF", "#E6D8FF", "#F9F5FF"),
         "junk_candidates": ("Bulk Mail", "迷惑メール", "Junk", "Spam", "Bulk"),
@@ -126,7 +127,7 @@ DEFAULT_SETTINGS = {
     "scan_interval_sec": 120,
     "network_timeout": 12,
     "max_retries": 2,
-    "max_fetch_per_folder": 300,
+    "max_fetch_per_folder": 500,
     "max_scan_per_account": 100,
 }
 

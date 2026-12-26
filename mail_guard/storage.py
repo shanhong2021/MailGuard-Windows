@@ -47,6 +47,12 @@ class Storage:
         self.settings = _read_json(os.path.join(self.dir, SETTINGS_FILE), copy.deepcopy(config.DEFAULT_SETTINGS))
         for k, v in config.DEFAULT_SETTINGS.items():
             self.settings.setdefault(k, v)
+        # 旧版本默认每文件夹只加载 300 封（两个账号就永远是 600），虚拟列表已支持大列表，升级到 500
+        if not self.settings.get("cap_v2"):
+            if int(self.settings.get("max_fetch_per_folder", 300)) == 300:
+                self.settings["max_fetch_per_folder"] = 500
+            self.settings["cap_v2"] = True
+            _atomic_write(os.path.join(self.dir, SETTINGS_FILE), self.settings)
         if "accounts" not in self.accounts or not isinstance(self.accounts["accounts"], list):
             self.accounts = {"accounts": []}
         if "rules" not in self.rules or not isinstance(self.rules["rules"], dict):

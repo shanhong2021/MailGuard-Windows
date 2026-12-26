@@ -41,15 +41,15 @@ CAT_STYLE = {
     config.CAT_BLACK: ("#DC2626", "#FEE2E2"),
 }
 
-BG = "#F3F6FB"
+BG = "#EEF2F8"
 CARD = "#FFFFFF"
 BORDER = "#E2E8F0"
-TEXT = "#1F2937"
+TEXT = "#1E293B"
 MUTED = "#64748B"
 PRIMARY = "#2563EB"
 FONT = ("Microsoft YaHei UI", 10)
 FONT_B = ("Microsoft YaHei UI", 10, "bold")
-FONT_TITLE = ("Microsoft YaHei UI", 15, "bold")
+FONT_TITLE = ("Microsoft YaHei UI", 16, "bold")
 
 
 def fetch_android_release() -> tuple[str, str] | None:
@@ -111,21 +111,20 @@ class RoundedButton(tk.Canvas):
 
     def _draw(self, bg: str | None = None):
         self.delete("all")
-        fill = bg or (self._bg if self._enabled else "#F3F5F9")
-        fg = self._fg if self._enabled else "#A1AAB8"
+        fill = bg or (self._bg if self._enabled else "#EEF1F5")
+        fg = self._fg if self._enabled else "#A8B0BD"
         bd = self._border if self._enabled else "#E5E9F0"
         w, h = int(self["width"]), int(self["height"])
-        r = self._radius
-        self.create_arc((0, 0, 2 * r, 2 * r), start=90, extent=90, fill=fill, outline=bd, width=1)
-        self.create_arc((w - 2 * r, 0, w, 2 * r), start=0, extent=90, fill=fill, outline=bd, width=1)
-        self.create_arc((0, h - 2 * r, 2 * r, h), start=180, extent=90, fill=fill, outline=bd, width=1)
-        self.create_arc((w - 2 * r, h - 2 * r, w, h), start=270, extent=90, fill=fill, outline=bd, width=1)
-        self.create_rectangle((r, 0, w - r, h), fill=fill, outline="")
-        self.create_rectangle((0, r, w, h - r), fill=fill, outline="")
-        self.create_line((r, 0, w - r, 0), fill=bd)
-        self.create_line((r, h, w - r, h), fill=bd)
-        self.create_line((0, r, 0, h - r), fill=bd)
-        self.create_line((w, r, w, h - r), fill=bd)
+        r = max(2, min(self._radius, h / 2 - 1, w / 2 - 1))
+        x1, y1, x2, y2 = 1.0, 1.0, w - 1.0, h - 1.0
+        # 单条平滑多边形绘制圆角矩形，避免四段圆弧+描边产生的接缝/毛刺
+        pts = [
+            x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1,
+            x2, y1, x2, y1 + r, x2, y1 + r, x2, y2 - r, x2, y2 - r,
+            x2, y2, x2 - r, y2, x2 - r, y2, x1 + r, y2, x1 + r, y2,
+            x1, y2, x1, y2 - r, x1, y2 - r, x1, y1 + r, x1, y1 + r, x1, y1,
+        ]
+        self.create_polygon(pts, smooth=True, splinesteps=18, fill=fill, outline=bd, width=1)
         self.create_text((w / 2, h / 2), text=self._text, fill=fg, font=self._font)
 
     def _on_hover(self, entering: bool):
@@ -160,24 +159,28 @@ class RoundedButton(tk.Canvas):
 class MailListView(tk.Canvas):
     """自绘邮件列表：支持复选框、账号彩色标签、行选中与滚动。"""
 
-    COLS = (36, 152, 190, 0, 120)  # 0 = stretch
+    COLS = (40, 156, 188, 0, 116)  # 0 = stretch
     HEADERS = ("", "邮箱账号", "发件人", "主题", "时间")
-    ROW_H = 38
-    HEAD_H = 34
+    ROW_H = 40
+    HEAD_H = 36
 
     def __init__(self, master, on_select=None, on_toggle_check=None):
-        super().__init__(master, bg=CARD, highlightthickness=1, highlightbackground=BORDER, bd=0)
+        super().__init__(master, bg=CARD, highlightthickness=1, highlightbackground=BORDER, bd=0,
+                         yscrollincrement=self.ROW_H)
         self.items: list = []
         self.selected = -1
         self.checked: set[int] = set()
+        self.empty_hint = "暂无邮件"
         self.on_select = on_select
         self.on_toggle_check = on_toggle_check
-        self.scroll = ttk.Scrollbar(master, orient="vertical", command=self.yview)
-        self.configure(yscrollcommand=self.scroll.set)
+        self._redraw_job = None
+        self._in_redraw = False
+        self.scroll = ttk.Scrollbar(master, orient="vertical", command=self._scroll_cmd)
+        self.configure(yscrollcommand=self._on_yscroll)
         self.pack(side="left", fill="both", expand=True)
         self.scroll.pack(side="right", fill="y")
-        self.bind("<Configure>", lambda _=None: self.redraw())
-        self.bind("<MouseWheel>", lambda e: self.yview_scroll(-1 * (e.delta // 120), "units"))
+        self.bind("<Configure>", lambda _=None: self._schedule_redraw())
+        self.bind("<MouseWheel>", self._on_wheel)
         self.bind("<Button-1>", self._on_click)
 
     def _col_bounds(self):
@@ -255,13 +258,49 @@ class MailListView(tk.Canvas):
                 self.on_select(self.items[row])
         self.redraw()
 
+    def _scroll_cmd(self, *args):
+        self.yview(*args)
+        self._schedule_redraw()
+
+    def _on_yscroll(self, first, last):
+        # 只更新滚动条，不在这里触发重绘：redraw 里 delete/scrollregion 都会回调本函数，
+        # 若再调度重绘会形成死循环（update_idletasks 永不返回）。
+        self.scroll.set(first, last)
+
+    def _on_wheel(self, event):
+        step = -1 if getattr(event, "delta", 0) > 0 else 1
+        self.yview_scroll(step * 3, "units")
+        self._schedule_redraw()
+        return "break"
+
+    def _schedule_redraw(self):
+        if self._redraw_job is None:
+            try:
+                self._redraw_job = self.after_idle(self._run_redraw)
+            except tk.TclError:
+                self._redraw_job = None
+
+    def _run_redraw(self):
+        self._redraw_job = None
+        self.redraw()
+
     def redraw(self):
+        """只绘制可视区域内的行（虚拟列表），几百上千封邮件也能秒开、滚动不卡。"""
+        self._redraw_job = None
+        self._in_redraw = True
+        try:
+            self._redraw()
+        finally:
+            self._in_redraw = False
+
+    def _redraw(self):
         self.delete("all")
         w = self.winfo_width()
+        h = self.winfo_height()
         if w < 100:
             return
         bounds = self._col_bounds()
-        total_h = self.HEAD_H + (len(self.items) or 5) * self.ROW_H
+        total_h = self.HEAD_H + max(len(self.items), 1) * self.ROW_H
         self.configure(scrollregion=(0, 0, w, total_h))
         # 表头
         self.create_rectangle((0, 0, w, self.HEAD_H), fill="#F8FAFD", outline="")
@@ -280,37 +319,55 @@ class MailListView(tk.Canvas):
                                        "bold" if i == 0 else "normal"))
             return
 
-        for row, it in enumerate(self.items):
-            y0 = self.HEAD_H + row * self.ROW_H
-            y1 = y0 + self.ROW_H
-            fg, bg = chip_style(it.provider, it.shade)
-            row_bg = "#EAF2FF" if row == self.selected else ("#FFFFFF" if row % 2 == 0 else "#FAFBFE")
-            self.create_rectangle((0, y0, w, y1), fill=row_bg, outline="")
-            self.create_line((0, y1, w, y1), fill="#F0F3F8")
-            # checkbox
-            cx = (bounds[0][0] + bounds[0][1]) / 2
-            self.create_text((cx, (y0 + y1) / 2), text="☑" if row in self.checked else "☐",
-                             fill=PRIMARY if row in self.checked else "#94A3B8", font=("Segoe UI Symbol", 13))
-            # 账号列：浅色底 + 彩色类型标签 + 账号标识
-            ax0, ax1 = bounds[1]
-            self.create_rectangle((ax0 + 4, y0 + 5, ax1 - 4, y1 - 5), fill=bg, outline="")
-            tag = config.PROVIDERS.get(it.provider, {}).get("tag", it.provider)
-            self.create_rectangle((ax0 + 8, y0 + 9, ax0 + 8 + 10 * len(tag) + 12, y1 - 9),
-                                  fill=fg, outline="")
-            self.create_text((ax0 + 14 + 5 * len(tag), (y0 + y1) / 2), text=tag,
-                             fill="#FFFFFF", font=("Microsoft YaHei UI", 8, "bold"))
-            label_x = ax0 + 22 + 10 * len(tag)
-            self.create_text((label_x, (y0 + y1) / 2), anchor="w",
-                             text=self._clip(it.account_label, ax1 - label_x - 6, False),
-                             fill=fg, font=("Microsoft YaHei UI", 9, "bold"))
-            # 发件人 / 主题 / 时间
-            sender = it.sender_name or it.sender
-            self.create_text((bounds[2][0] + 8, (y0 + y1) / 2), anchor="w", text=self._clip(sender, bounds[2][1] - bounds[2][0] - 14, False),
-                             fill=TEXT, font=FONT)
-            self.create_text((bounds[3][0] + 8, (y0 + y1) / 2), anchor="w", text=self._clip(it.subject, bounds[3][1] - bounds[3][0] - 14, False),
-                             fill=TEXT, font=FONT)
-            self.create_text((bounds[4][0] + 6, (y0 + y1) / 2), anchor="w", text=it.date_str[:16],
-                             fill=MUTED, font=("Microsoft YaHei UI", 9))
+        top = self.canvasy(0)
+        first = max(0, int((top - self.HEAD_H) // self.ROW_H))
+        visible = max(1, int(max(h, 120) // self.ROW_H)) + 2
+        for row in range(first, min(len(self.items), first + visible)):
+            self._draw_row(row, w, bounds)
+
+    def _draw_row(self, row: int, w: int, bounds):
+        it = self.items[row]
+        y0 = self.HEAD_H + row * self.ROW_H
+        y1 = y0 + self.ROW_H
+        mid = (y0 + y1) / 2
+        fg, bg = chip_style(it.provider, it.shade)
+        selected = row == self.selected
+        row_bg = "#EAF2FF" if selected else ("#FFFFFF" if row % 2 == 0 else "#FBFCFE")
+        self.create_rectangle((0, y0, w, y1), fill=row_bg, outline="")
+        if selected:
+            self.create_rectangle((0, y0, 3, y1), fill=PRIMARY, outline="")
+        self.create_line((0, y1, w, y1), fill="#F0F3F8")
+        # 自绘复选框，比字体符号更清晰
+        cx = (bounds[0][0] + bounds[0][1]) / 2
+        if row in self.checked:
+            self.create_rectangle((cx - 8, mid - 8, cx + 8, mid + 8), fill=PRIMARY, outline=PRIMARY)
+            self.create_line((cx - 4, mid, cx - 1, mid + 3.5, cx + 4.5, mid - 3.5),
+                             fill="#FFFFFF", width=2, capstyle="round", joinstyle="round")
+        else:
+            self.create_rectangle((cx - 8, mid - 8, cx + 8, mid + 8), fill="#FFFFFF",
+                                  outline="#C4CEDB", width=1)
+        # 账号列：浅色底 + 彩色类型标签 + 账号标识
+        ax0, ax1 = bounds[1]
+        self.create_rectangle((ax0 + 4, y0 + 6, ax1 - 4, y1 - 6), fill=bg, outline="")
+        tag = config.PROVIDERS.get(it.provider, {}).get("tag", it.provider)
+        tag_w = 10 * len(tag) + 14
+        self.create_rectangle((ax0 + 9, y0 + 10, ax0 + 9 + tag_w, y1 - 10), fill=fg, outline="")
+        self.create_text((ax0 + 9 + tag_w / 2, mid), text=tag, fill="#FFFFFF",
+                         font=("Microsoft YaHei UI", 8, "bold"))
+        label_x = ax0 + 15 + tag_w
+        self.create_text((label_x, mid), anchor="w",
+                         text=self._clip(it.account_label, ax1 - label_x - 4, False),
+                         fill=fg, font=("Microsoft YaHei UI", 9, "bold"))
+        # 发件人 / 主题 / 时间
+        sender = it.sender_name or it.sender
+        self.create_text((bounds[2][0] + 8, mid), anchor="w",
+                         text=self._clip(sender, bounds[2][1] - bounds[2][0] - 14, False),
+                         fill=TEXT, font=FONT)
+        self.create_text((bounds[3][0] + 8, mid), anchor="w",
+                         text=self._clip(it.subject, bounds[3][1] - bounds[3][0] - 14, False),
+                         fill=TEXT, font=FONT)
+        self.create_text((bounds[4][0] + 6, mid), anchor="w", text=it.date_str[:16],
+                         fill=MUTED, font=("Microsoft YaHei UI", 9))
 
     @staticmethod
     def _clip(text: str, max_px: int, _unused) -> str:
@@ -376,7 +433,9 @@ class Worker(threading.Thread):
             self._running_kind = kind
             self.emit("busy", True)
             try:
-                if kind in self.REFRESH_KINDS:
+                if kind == "auto_refresh":
+                    self.engine.auto_refresh()
+                elif kind in ("startup", "refresh"):
                     self.engine.scan_all_and_load()
                 elif kind == "scan_account":
                     self.engine.rescan_account(task[1])
@@ -385,11 +444,9 @@ class Worker(threading.Thread):
                 elif kind == "manual":
                     item, target = task[1], task[2]
                     ok = self.engine.manual_action(item, target)
-                    self.engine.load_panels()
                     self.emit("action_done", (ok, f"加入{config.CATEGORY_SHORT[target]}"))
                 elif kind == "delete":
                     n = self.engine.delete_selected(task[1])
-                    self.engine.load_panels()
                     self.emit("action_done", (True, f"已永久清除 {n} 封邮件"))
             except Exception as exc:
                 self.emit("log", ("error", "系统", f"后台任务异常：{exc}"))
@@ -432,6 +489,8 @@ class App(tk.Tk):
         self._log_lines = 0
         self._preview_cache: dict[str, str] = {}
         self._preview_key: str | None = None
+        self._pending_panels = None
+        self._panels_job = None
 
         def emit(kind, payload=None):
             if not self._destroyed:
@@ -456,6 +515,12 @@ class App(tk.Tk):
         if not storage.get_accounts():
             self.append_log("warn", "系统", "尚未添加邮箱账号，请点击右上角【账号管理】添加（仅使用授权码）")
         else:
+            # 先用上次的面板缓存秒开界面，再从网络同步最新邮件（不阻塞启动）
+            cached = self.engine.load_cached_panels()
+            if cached:
+                self._apply_panels(cached)
+                self.append_log("info", "系统",
+                                f"已恢复上次面板缓存（{sum(len(v) for v in cached.values())} 封），正在后台同步最新邮件…")
             self.worker.submit(("startup",))
         self.worker.start()
         self._schedule_scan()
@@ -496,19 +561,19 @@ class App(tk.Tk):
     # ---------- 界面构建 ----------
     def _build_ui(self):
         # 顶部标题栏
-        header = tk.Frame(self, bg=CARD, height=68)
+        header = tk.Frame(self, bg=CARD, height=62)
         header.pack(fill="x")
         header.pack_propagate(False)
         left = tk.Frame(header, bg=CARD)
-        left.pack(side="left", padx=20, pady=10)
-        badge = tk.Label(left, text="✉", bg=PRIMARY, fg="white", font=("Segoe UI Symbol", 16, "bold"),
-                         width=2, height=1)
-        badge.pack(side="left", padx=(0, 10))
+        left.pack(side="left", padx=18, pady=8)
+        badge = tk.Label(left, text="✉", bg=PRIMARY, fg="white", font=("Segoe UI Symbol", 14, "bold"),
+                         width=2, height=1, padx=4, pady=4)
+        badge.pack(side="left", padx=(0, 12))
         title_box = tk.Frame(left, bg=CARD)
         title_box.pack(side="left")
-        tk.Label(title_box, text=config.APP_NAME, bg=CARD, fg="#111827", font=FONT_TITLE).pack(anchor="w")
+        tk.Label(title_box, text=config.APP_NAME, bg=CARD, fg="#0F172A", font=FONT_TITLE).pack(anchor="w")
         tk.Label(title_box, text="验证码 > 白名单 > 黑名单 > 灰名单  ·  只自动识别验证码  ·  人工操作优先",
-                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w")
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(1, 0))
         right = tk.Frame(header, bg=CARD)
         right.pack(side="right", padx=20)
         self.btn_refresh = RoundedButton(right, "刷新同步", lambda: self.worker.submit(("refresh",)),
@@ -533,7 +598,7 @@ class App(tk.Tk):
         self.progress_row.pack_forget()
 
         # 账号状态栏
-        strip = tk.Frame(self, bg="#FAFBFE", height=54, highlightthickness=1, highlightbackground=BORDER)
+        strip = tk.Frame(self, bg="#FAFBFE", height=48, highlightthickness=1, highlightbackground=BORDER)
         strip.pack(fill="x")
         strip.pack_propagate(False)
         tk.Label(strip, text="账号状态", bg="#FAFBFE", fg=MUTED, font=FONT_B).pack(side="left", padx=(20, 10))
@@ -553,7 +618,7 @@ class App(tk.Tk):
 
         # 主体
         body = tk.Frame(self, bg=BG)
-        body.pack(fill="both", expand=True, padx=14, pady=12)
+        body.pack(fill="both", expand=True, padx=12, pady=8)
 
         nav = tk.Frame(body, bg=CARD, width=168, highlightthickness=1, highlightbackground=BORDER)
         nav.pack(side="left", fill="y", padx=(0, 12))
@@ -562,8 +627,8 @@ class App(tk.Tk):
         self.nav_buttons: dict[str, RoundedButton] = {}
         for panel in config.PANELS:
             b = RoundedButton(nav, config.PANEL_TITLES[panel], lambda p=panel: self.switch_panel(p),
-                              width=140, height=38, fg="#4B5563", bg="#FFFFFF", hover="#F0F5FF",
-                              border="#EEF1F7", bold=False)
+                              width=140, height=40, fg="#475569", bg="#FFFFFF", hover="#F0F5FF",
+                              border="#E5EAF2", bold=True, font_size=10)
             b.pack(padx=12, pady=4)
             self.nav_buttons[panel] = b
         tip = tk.Label(
@@ -571,43 +636,39 @@ class App(tk.Tk):
             text="规则说明\n• 自动仅识别验证码\n• 其余新邮件自动进灰箱\n• 勾选后可删除选中邮件\n• 删除需二次确认，不整箱清空\n• 同发件人加入分类会一并归拢",
             bg="#F8FAFD", fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left", anchor="w",
         )
-        tip.pack(fill="x", padx=12, pady=(20, 12), ipadx=8, ipady=8)
+        tip.pack(fill="x", padx=12, pady=(18, 12), ipadx=8, ipady=10)
 
         right = tk.Frame(body, bg=BG)
         right.pack(side="left", fill="both", expand=True)
 
-        # 工具栏
-        toolbar = tk.Frame(right, bg=CARD, height=56, highlightthickness=1, highlightbackground=BORDER)
-        toolbar.pack(fill="x", pady=(0, 10))
+        # 工具栏：左侧标题+分类按钮，右侧全选+删除，绝不互相挤占
+        toolbar = tk.Frame(right, bg=CARD, height=50, highlightthickness=1, highlightbackground=BORDER)
+        toolbar.pack(fill="x", pady=(0, 8))
         toolbar.pack_propagate(False)
-        self.panel_title = tk.Label(toolbar, text="码箱", bg=CARD, fg="#111827", font=FONT_TITLE)
+        self.panel_title = tk.Label(toolbar, text="码箱", bg=CARD, fg="#0F172A", font=FONT_TITLE)
         self.panel_title.pack(side="left", padx=(16, 6))
-        self.panel_count = tk.Label(toolbar, text="0 封", bg=CARD, fg=MUTED, font=FONT)
-        self.panel_count.pack(side="left")
+        self.panel_count = tk.Label(toolbar, text="0 封", bg="#EEF2FF", fg=PRIMARY,
+                                    font=("Microsoft YaHei UI", 9, "bold"), padx=8, pady=2)
+        self.panel_count.pack(side="left", padx=(0, 8))
         self.action_buttons: dict[str, RoundedButton] = {}
         action_frame = tk.Frame(toolbar, bg=CARD)
-        action_frame.pack(side="left", padx=(18, 0))
+        action_frame.pack(side="left", padx=(6, 0))
         for cat in (config.CAT_WHITE, config.CAT_GREY, config.CAT_BLACK, config.CAT_CODE):
             fg, bg = CAT_STYLE[cat]
             b = RoundedButton(action_frame, f"加入{config.CATEGORY_SHORT[cat]}",
-                              lambda c=cat: self.on_manual_action(c), width=86, height=32,
+                              lambda c=cat: self.on_manual_action(c), width=82, height=32,
                               fg=fg, bg=bg, hover="#E2E8F0", border=fg, bold=True, font_size=9)
-            b.pack(side="left", padx=4)
+            b.pack(side="left", padx=3)
             self.action_buttons[cat] = b
-        # 全选 + 清除按钮紧跟分类按钮放在左侧，绝不会被右侧边缘或任务栏挤出视野
-        sep = tk.Frame(toolbar, bg=BORDER, width=1, height=24)
-        sep.pack(side="left", padx=(12, 6))
+        # 删除按钮与全选固定靠右（任何面板、任何窗口宽度都不会被挤出视野）
+        self.btn_clear = RoundedButton(toolbar, "删除选中邮件", self.on_delete_selected, width=120, height=32,
+                                       fg="white", bg="#DC2626", hover="#B91C1C", border="#DC2626", bold=True, font_size=9)
+        self.btn_clear.pack(side="right", padx=(4, 14))
         self.var_select_all = tk.BooleanVar(value=False)
         self.chk_all = tk.Checkbutton(toolbar, text="全选", variable=self.var_select_all,
                                       command=self.on_select_all, bg=CARD, fg=TEXT, font=FONT,
-                                      activebackground=CARD, bd=0)
-        self.chk_all.pack(side="left", padx=(2, 4))
-        self.btn_clear = RoundedButton(toolbar, "删除选中邮件", self.on_delete_selected, width=132, height=32,
-                                       fg="white", bg="#DC2626", hover="#B91C1C", border="#DC2626", bold=True, font_size=9)
-        self.btn_clear.pack(side="left", padx=(4, 8))
-        self.clear_hint = tk.Label(toolbar, text="", bg=CARD, fg="#94A3B8",
-                                   font=("Microsoft YaHei UI", 8))
-        self.clear_hint.pack(side="left")
+                                      activebackground=CARD, bd=0, highlightthickness=0)
+        self.chk_all.pack(side="right", padx=(4, 6))
 
         # 邮件列表（上）与 预览/日志（下）：分隔条可上下拖动
         main_pane = tk.PanedWindow(right, orient="vertical", bg=BG,
@@ -644,14 +705,14 @@ class App(tk.Tk):
 
         def _init_panes(_=None):
             if main_pane.winfo_width() > 100:
-                main_pane.sash_place(0, 0, int(main_pane.winfo_height() * 0.50))
+                main_pane.sash_place(0, 0, int(main_pane.winfo_height() * 0.58))
             if bottom.winfo_width() > 100:
                 bottom.sash_place(0, int(bottom.winfo_width() * 0.68), 0)
         self.after(250, _init_panes)
 
         # 底部状态栏
         self.status_label = tk.Label(self, text="准备就绪", bg="#E8EEF9", fg=MUTED,
-                                     font=("Microsoft YaHei UI", 9), anchor="w")
+                                     font=("Microsoft YaHei UI", 9), anchor="w", padx=16, pady=4)
         self.status_label.pack(fill="x", side="bottom")
 
     # ---------- 事件与信号 ----------
@@ -860,10 +921,10 @@ class App(tk.Tk):
     def switch_panel(self, panel):
         self.current_panel = panel
         for p, b in self.nav_buttons.items():
-            b.set_colors(fg="#1D4ED8" if p == panel else "#4B5563",
-                         bg="#E5EEFF" if p == panel else "#FFFFFF",
-                         hover="#E5EEFF" if p == panel else "#F0F5FF",
-                         border="#B9D0FF" if p == panel else "#EEF1F7")
+            b.set_colors(fg="#1D4ED8" if p == panel else "#475569",
+                         bg="#DBEAFE" if p == panel else "#FFFFFF",
+                         hover="#DBEAFE" if p == panel else "#F0F5FF",
+                         border="#93C5FD" if p == panel else "#E5EAF2")
         self.panel_title.config(text=config.PANEL_TITLES[panel])
         self.var_select_all.set(False)
         # 先全部取消再按固定顺序排列，避免 pack_forget/repack 导致按钮顺序随切换漂移
@@ -875,6 +936,20 @@ class App(tk.Tk):
         self._render_table()
 
     def on_panels(self, data):
+        """合并短时间内的多次面板推送（实时归类时每封推送一次），避免主线程被反复重绘拖死。"""
+        self._pending_panels = data
+        if self._panels_job is None and not self._destroyed:
+            self._panels_job = self.after(40, self._apply_pending_panels)
+
+    def _apply_pending_panels(self):
+        self._panels_job = None
+        data = self._pending_panels
+        self._pending_panels = None
+        if data is None or self._destroyed:
+            return
+        self._apply_panels(data)
+
+    def _apply_panels(self, data):
         for p in config.PANELS:
             self.current_items[p] = data.get(p, [])
         for p in config.PANELS:
@@ -1053,7 +1128,8 @@ class App(tk.Tk):
 
     def _on_scan_timer(self):
         if not self._busy and [a for a in self.storage.get_accounts() if a.get("enabled", True)]:
-            self.worker.submit(("refresh",))
+            # 定时同步只增量处理收件箱新邮件，不整库重载；需要全量刷新时点「刷新同步」
+            self.worker.submit(("auto_refresh",))
         self.after(self._scan_interval, self._on_scan_timer)
 
     def on_close(self):
@@ -1144,8 +1220,9 @@ class AccountDialog(BaseDialog):
         self.storage = storage
         self.editing_id = None
         note = tk.Label(self,
-                        text="安全提示：仅填写 QQ 邮箱授权码 / Gmail 应用专用密码 / Yahoo 日本アプリパスワード，"
-                             "严禁填写账号登录密码。账号配置保存在本地 JSON 文件中。",
+                        text="安全提示：QQ 填邮箱授权码；Gmail 填应用专用密码；Yahoo 日本填 Yahoo! JAPAN ID 登录密码"
+                             "（Yahoo 日本没有应用专用密码）；Hotmail 填微软应用密码。严禁填写 QQ/Gmail/Hotmail 登录密码。"
+                             "账号配置保存在本地 JSON 文件中。",
                         bg="#EFF6FF", fg="#1E40AF", font=FONT, wraplength=820, justify="left", anchor="w")
         note.pack(fill="x", padx=16, pady=(14, 8), ipadx=10, ipady=6)
 
@@ -1164,8 +1241,8 @@ class AccountDialog(BaseDialog):
              "自定义备注名，用于在邮件列表中区分同类型的不同账号；留空会自动生成"),
             ("邮箱地址", "username", "例如：123456@qq.com",
              "填写完整邮箱地址，作为 IMAP 登录用户名"),
-            ("授权码", "auth", "填写 16 位授权码 / 应用专用密码",
-             "仅填授权码或应用专用密码，严禁填写账号登录密码"),
+            ("授权码", "auth", "授权码 / 应用专用密码 / Yahoo 日本登录密码",
+             "QQ/Gmail/Hotmail 填授权码或应用专用密码；Yahoo 日本填 Yahoo! JAPAN ID 登录密码"),
         ]
         for idx, (title, key, placeholder, sub_hint) in enumerate(fields):
             r = idx * 2
@@ -1253,7 +1330,7 @@ class AccountDialog(BaseDialog):
         guide = {
             "QQ": "QQ 邮箱网页版 → 设置 → 账号与安全 → IMAP/SMTP 服务 → 开启并生成授权码（16 位，去掉空格）",
             "Gmail": "Google 账号 → 安全性 → 开启两步验证 → 应用专用密码 → 生成 16 位应用专用密码",
-            "YahooJP": "Yahoo! JAPAN アカウント → セキュリティ → アプリパスワード → 生成（半角英数字）",
+            "YahooJP": "Yahoo! JAPAN 没有应用专用密码，请填写 Yahoo! JAPAN ID 登录密码。长期登录必做（网页版 mail.yahoo.co.jp → ⚙ 設定 → メール設定 → IMAP/POP/SMTPアクセス）：①「Yahoo! JAPAN公式サービス以外からのアクセス」设为「許可する」；②IMAP 设为「利用する」并保存；③同页「海外からのアクセス制限」设为「無効」（挂 VPN 也会被当海外拦截）；保存后等 5–10 分钟再点重连。若被 F003 临时锁定，等 6–8 小时且期间不要反复重试。",
             "HotmailJP": "account.microsoft.com/security → セキュリティ → 2段階認証をオン → アプリパスワード → 生成（16 位，去掉空格）",
         }.get(self.var_provider.get(), "请到邮箱官网开启 IMAP 并生成应用授权码")
         self.hint.config(text=f"服务器：{p['host']}:{p['port']}（SSL）  ｜  凭据：{p['credential_hint']}\n"

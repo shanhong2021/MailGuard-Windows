@@ -58,17 +58,36 @@ def main():
             app.mail_list.selected = 0
             app._refresh_buttons()
             assert all(b._enabled for b in app.action_buttons.values()), f"{panel}: 选中后分类按钮仍灰色"
-            app.on_panels({p: app.current_items[p] for p in config.PANELS})
+            app._apply_panels({p: app.current_items[p] for p in config.PANELS})
             assert app.mail_list.selected == 0, f"{panel}: 实时刷新冲掉了选中状态"
             assert all(b._enabled for b in app.action_buttons.values()), f"{panel}: 刷新后分类按钮变灰"
             # 移动后 UID 变化但内容相同，也要保住选中与按钮状态
             app.current_items[panel] = [fake_item(panel, uid="99")] + app.current_items[panel][1:]
-            app.on_panels({p: app.current_items[p] for p in config.PANELS})
+            app._apply_panels({p: app.current_items[p] for p in config.PANELS})
             assert app.mail_list.selected == 0, f"{panel}: UID 变化后丢失选中"
             assert all(b._enabled for b in app.action_buttons.values()), f"{panel}: UID 变化后分类按钮变灰"
             app.on_busy(False)
         app.append_log("error", "[QQ-账号1]", "网络异常测试")
         assert "网络异常测试" in app.log_text.get("1.0", "end")
+
+        # 虚拟列表：600 封邮件只绘制可见的十几行，避免整表重绘把主线程卡死
+        app.deiconify()
+        app.geometry("1000x640+0+0")
+        app.update()
+        app.current_items[config.PANEL_GREY] = [
+            fake_item(config.PANEL_GREY, uid=str(i)) for i in range(1, 601)
+        ]
+        app.switch_panel(config.PANEL_GREY)
+        app.update()
+        assert len(app.mail_list.items) == 600
+        drawn_rows = len(app.mail_list.find_all())
+        assert drawn_rows < 200, f"列表未虚拟化：一次绘制了 {drawn_rows} 个图元"
+        # 面板推送合并：连续多次 on_panels 只触发一次延后刷新
+        app.on_panels({p: app.current_items[p] for p in config.PANELS})
+        assert app._panels_job is not None, "面板推送未合并"
+        app._apply_pending_panels()
+        assert len(app.mail_list.items) == 600
+        app.withdraw()
 
         # 账号管理弹窗：删除按钮必须在可视区域内且能真正删除账号
         storage.add_account({"provider": "QQ", "alias": "QQ-账号1", "username": "a@qq.com",

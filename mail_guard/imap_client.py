@@ -283,6 +283,49 @@ def parse_message(raw: bytes, uid: str, flags: str = "") -> MailInfo:
     )
 
 
+def _expand_uid_set(spec: str) -> list[int]:
+    """展开 IMAP UID 集合（如 1,3:5,8）为整数列表。"""
+    out: list[int] = []
+    for part in spec.split(","):
+        part = part.strip()
+        if not part:
+            continue
+        if ":" in part:
+            a, b = part.split(":", 1)
+            lo, hi = int(a), int(b)
+            if lo > hi:
+                lo, hi = hi, lo
+            out.extend(range(lo, hi + 1))
+        else:
+            out.append(int(part))
+    return out
+
+
+def parse_copyuid(data, src_uids: list[str]) -> list[str]:
+    """解析 UID MOVE/COPY 响应中的 [COPYUID <validity> <src> <dst>]，按 src_uids 顺序返回新 UID（未知为空串）。"""
+    mapping: dict[str, str] = {}
+    for item in data or []:
+        try:
+            chunk = item.decode("ascii", "ignore") if isinstance(item, bytes) else str(item)
+        except Exception:
+            continue
+        for m in re.finditer(r"COPYUID\s+\d+\s+([0-9:,*]+)\s+([0-9:,*]+)", chunk):
+            try:
+                src = _expand_uid_set(m.group(1))
+                dst = _expand_uid_set(m.group(2))
+            except ValueError:
+                continue
+            if len(src) == len(dst):
+                for s, d in zip(src, dst):
+                    mapping[str(s)] = str(d)
+    return [mapping.get(str(u), "") for u in src_uids]
+
+
+def _uids_from_search(data) -> list[str]:
+    text = b" ".join(d for d in (data or []) if isinstance(d, bytes)).decode("ascii", errors="ignore")
+    return [x for x in text.split() if x.isdigit()]
+
+
 def retry_call(fn, attempts: int = 3, base_delay: float = 0.8):
     """有限次数重试；失败抛 NetworkError。"""
     last_exc: Exception | None = None
@@ -456,8 +499,25 @@ class IMAPSession:
         status, data = self._cmd(self.conn.uid, "SEARCH", None, criterion)
         if status != "OK":
             raise NetworkError(f"搜索文件夹失败：{status}")
-        text = b" ".join(d for d in (data or []) if isinstance(d, bytes)).decode("ascii", errors="ignore")
-        return [x for x in text.split() if x.isdigit()]
+        return _uids_from_search(data)
+
+    def search_from(self, sender: str) -> list[str] | None:
+        """按发件人地址搜索当前文件夹全部 UID（不受面板 300 封上限影响）。
+
+        返回 None 表示该发件人地址无法用服务器搜索（非 ASCII），调用方应回退到缓存。
+        返回 [] 表示搜索成功但没有匹配邮件。
+        """
+        addr = (sender or "").strip()
+        if not addr or not addr.isascii():
+            return None
+        quoted = '"' + addr.replace("\\", "\\\\").replace('"', '\\"') + '"'
+        try:
+            status, data = self._cmd(self.conn.uid, "SEARCH", "FROM", quoted)
+        except NetworkError:
+            raise
+        if status != "OK":
+            return []
+        return _uids_from_search(data)
 
     def fetch_headers_batch(self, uids: list[str], batch_size: int = 80) -> list[MailInfo]:
         """批量只取邮件头，供面板列表高速加载（不下载正文和附件）。"""
@@ -515,22 +575,51 @@ class IMAPSession:
             return None
         return parse_message(best, uid, flags)
 
-    def move_uid(self, uid: str, dest_raw: str) -> None:
-        """优先 UID MOVE；不支持则 COPY + \\Deleted + EXPUNGE。"""
+    def move_uid(self, uid: str, dest_raw: str) -> str | None:
+        """移动一封邮件，返回目标文件夹中的新 UID（服务器未返回 COPYUID 时为 None）。"""
+        uids = self.move_uids([str(uid)], dest_raw)
+        return uids[0] if uids and uids[0] else None
+
+    def move_uids(self, uids: list[str], dest_raw: str) -> list[str]:
+        """批量移动邮件（单条 UID MOVE 命令），返回与 uids 顺序对应的新 UID 列表（未知为空串）。
+
+        优先 UID MOVE；不支持则 COPY + \\Deleted + EXPUNGE。失败抛 NetworkError。
+        """
+        uids = [str(u) for u in uids if str(u).strip()]
+        if not uids:
+            return []
+        dest = self._qfolder(dest_raw)
+        uid_set = ",".join(uids)
         try:
-            status, _ = self.conn.uid("MOVE", uid, self._qfolder(dest_raw))
-            if status == "OK":
-                return
+            status, data = self.conn.uid("MOVE", uid_set, dest)
         except Exception:
-            # 服务器不支持 MOVE 或连接出错，交由带重试的 COPY 分支处理
-            pass
-        status, _ = self._cmd(self.conn.uid, "COPY", uid, self._qfolder(dest_raw))
+            status, data = "NO", []
+        if status == "OK":
+            got = parse_copyuid(data, uids)
+            return [g or "" for g in got]
+        # 回退：COPY 到目标文件夹，再打 \Deleted 并 EXPUNGE
+        status, data = self._cmd(self.conn.uid, "COPY", uid_set, dest)
         if status != "OK":
             raise NetworkError(f"复制邮件失败：{status}")
-        self.delete_uid(uid)
+        got = parse_copyuid(data, uids)
+        status, _ = self._cmd(self.conn.uid, "STORE", uid_set, "+FLAGS", r"(\Deleted)")
+        if status != "OK":
+            raise NetworkError(f"标记删除失败：{status}")
+        status, _ = self._cmd(self.conn.expunge)
+        if status != "OK":
+            raise NetworkError(f"永久删除失败：{status}")
+        return [g or "" for g in got]
 
     def delete_uid(self, uid: str) -> None:
-        status, _ = self._cmd(self.conn.uid, "STORE", uid, "+FLAGS", r"(\Deleted)")
+        self.delete_uids([str(uid)])
+
+    def delete_uids(self, uids: list[str]) -> None:
+        """批量永久删除（标记 \\Deleted 后 EXPUNGE）。失败抛 NetworkError。"""
+        uids = [str(u) for u in uids if str(u).strip()]
+        if not uids:
+            return
+        uid_set = ",".join(uids)
+        status, _ = self._cmd(self.conn.uid, "STORE", uid_set, "+FLAGS", r"(\Deleted)")
         if status != "OK":
             raise NetworkError(f"标记删除失败：{status}")
         status, _ = self._cmd(self.conn.expunge)

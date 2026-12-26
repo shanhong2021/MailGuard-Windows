@@ -149,7 +149,10 @@ class TestStorage(unittest.TestCase):
 
 
 class FakeSession:
-    """模拟 IMAP 会话，用于验证引擎行为与网络失败保护。"""
+    """模拟 IMAP 会话，用于验证引擎行为与网络失败保护。
+
+    MOVE 后像真实服务器一样给邮件分配新 UID（递增），并支持按 FROM 搜索。
+    """
     def __init__(self, account, settings):
         self.account = account
         self.folders = {"INBOX": "INBOX", "[Gmail]/Spam": "[Gmail]/Spam"}
@@ -166,6 +169,7 @@ class FakeSession:
         }
         self.moves: list[tuple[str, str, str]] = []
         self.fail_on_move = False
+        self.current = "INBOX"
 
     def __enter__(self):
         return self
@@ -189,24 +193,58 @@ class FakeSession:
     def search_uids(self, criterion="ALL"):
         return [uid for uid, _ in self.data.get(self.current, [])]
 
+    def search_from(self, sender):
+        want = (sender or "").strip().lower()
+        return [u for u, raw in self.data.get(self.current, [])
+                if parse_message(raw, u).sender == want]
+
     def fetch_mail(self, uid):
         for u, raw in self.data.get(self.current, []):
             if u == uid:
                 return parse_message(raw, uid)
         return None
 
+    def fetch_headers_batch(self, uids, batch_size=80):
+        out = []
+        for u in uids:
+            m = self.fetch_mail(u)
+            if m is not None:
+                out.append(m)
+        return out
+
+    def _next_uid(self, folder) -> str:
+        nums = [int(u) for u, _ in self.data.get(folder, []) if u.isdigit()]
+        return str(max(nums + [1000]) + 1)
+
     def move_uid(self, uid, dest_raw):
+        new = self.move_uids([uid], dest_raw)
+        return new[0] if new and new[0] else None
+
+    def move_uids(self, uids, dest_raw):
         if self.fail_on_move:
             raise NetworkError("模拟网络中断")
-        dest = next((k for k, v in self.folders.items() if v == dest_raw), dest_raw)
-        item = next(((u, raw) for u, raw in self.data[self.current] if u == uid), None)
-        if item:
-            self.data[self.current].remove(item)
-            self.data.setdefault(dest, []).append(item)
-            self.moves.append((self.current, uid, dest))
+        dest = next((k for k, raw in self.folders.items() if raw == dest_raw), dest_raw)
+        out: list[str] = []
+        for uid in uids:
+            item = next(((u, raw) for u, raw in self.data.get(self.current, []) if u == uid), None)
+            if item:
+                self.data[self.current].remove(item)
+                new_uid = self._next_uid(dest)
+                self.data.setdefault(dest, []).append((new_uid, item[1]))
+                self.moves.append((self.current, uid, dest))
+                out.append(new_uid)
+            else:
+                out.append("")
+        return out
 
     def delete_uid(self, uid):
-        self.data[self.current] = [(u, r) for u, r in self.data[self.current] if u != uid]
+        self.delete_uids([uid])
+
+    def delete_uids(self, uids):
+        before = len(self.data.get(self.current, []))
+        self.data[self.current] = [(u, r) for u, r in self.data.get(self.current, [])
+                                   if u not in {str(x) for x in uids}]
+        return before - len(self.data[self.current])
 
 
 class TestEngine(unittest.TestCase):
@@ -244,6 +282,10 @@ class TestEngine(unittest.TestCase):
             self.assertEqual(len(sess.data["INBOX"]), 1)  # white remains
             # 每归类一封就即时刷新一次面板，数量逐级递增（1→2→3→4）
             self.assertEqual(self.panel_events, [1, 2, 3, 4])
+            # 移动进目标文件夹的面板项必须使用新文件夹中的真实 UID（不是源 INBOX 的旧 UID）
+            self.assertEqual(self.engine._last_panels[config.PANEL_CODE][0].uid, "1001")
+            self.assertEqual(self.engine._last_panels[config.PANEL_GREY][0].uid, "1001")
+            self.assertEqual(self.engine._last_panels[config.PANEL_JUNK][0].uid, "1001")
             # 二次扫描不重复处理
             self.engine.scan_account(self.acc)
             self.assertEqual(len(sess.moves), 3)
@@ -254,10 +296,12 @@ class TestEngine(unittest.TestCase):
         mod = __import__("mail_guard.engine", fromlist=["IMAPSession"])
         orig = mod.IMAPSession
         sess = FakeSession(self.acc, {})
+        sess.folders["灰箱"] = encode_mutf7("灰箱")
+        sess.data["灰箱"] = [("55", build_raw_mail("code@x.com", "Hi", "hello"))]
         sess.fail_on_move = True
         mod.IMAPSession = lambda a, s: sess
         try:
-            item = {"account_id": self.acc["id"], "folder": "灰箱", "uid": "1", "sender": "code@x.com", "panel": "grey"}
+            item = {"account_id": self.acc["id"], "folder": "灰箱", "uid": "55", "sender": "code@x.com", "panel": "grey"}
             ok = self.engine.manual_action(item, config.CAT_WHITE)
             self.assertFalse(ok)
             self.assertIsNone(self.s.get_rule("code@x.com"))
@@ -282,6 +326,106 @@ class TestEngine(unittest.TestCase):
             self.assertEqual(len(sess.data["INBOX"]), 4)
         finally:
             mod.IMAPSession = orig
+
+
+    def test_manual_action_sweeps_all_same_sender_and_updates_panels_without_reload(self):
+        """加入黑名单后：灰箱/垃圾箱里同一发件人全部归拢，面板立即更新且 UID 准确（不整库重载）。"""
+        mod = __import__("mail_guard.engine", fromlist=["IMAPSession"])
+        orig = mod.IMAPSession
+        sess = FakeSession(self.acc, {})
+        sess.folders["灰箱"] = encode_mutf7("灰箱")
+        sess.folders["验证码箱"] = encode_mutf7("验证码箱")
+        sess.data["INBOX"] = []
+        sess.data["灰箱"] = [
+            ("302", build_raw_mail("temu@x.com", "Sale 1", "hi")),
+            ("303", build_raw_mail("other@x.com", "Other", "hi")),
+            ("305", build_raw_mail("Temu@x.com", "Sale 2", "hi")),
+        ]
+        sess.data["[Gmail]/Spam"] = [("401", build_raw_mail("temu@x.com", "Old junk", "hi"))]
+        mod.IMAPSession = lambda a, s: sess
+        try:
+            self.engine.load_panels()
+            self.assertEqual({m.uid for m in self.engine._last_panels[config.PANEL_GREY]},
+                             {"302", "303", "305"})
+            item = {"account_id": self.acc["id"], "folder": "灰箱", "uid": "302",
+                    "sender": "temu@x.com", "panel": config.PANEL_GREY}
+            ok = self.engine.manual_action(item, config.CAT_BLACK)
+            self.assertTrue(ok)
+            self.assertEqual(self.s.get_rule("temu@x.com"), config.CAT_BLACK)
+            # 灰箱中所有 temu 邮件（含大小写不同、缓存里另一封）全部移走，其他人的保留
+            grey = self.engine._last_panels[config.PANEL_GREY]
+            self.assertEqual([m.sender for m in grey], ["other@x.com"])
+            # 垃圾箱面板更新为服务器上该发件人的全部邮件，且新 UID 不是旧 UID
+            junk = self.engine._last_panels[config.PANEL_JUNK]
+            self.assertEqual(len(junk), 3)
+            self.assertTrue(all(m.sender == "temu@x.com" for m in junk))
+            self.assertTrue({m.uid for m in junk}.isdisjoint({"302", "305"}))
+            self.assertEqual(len(sess.moves), 2)  # 302 与 305，且都以黑名单垃圾箱为目标
+            self.assertTrue(all(dest == "[Gmail]/Spam" for _, _, dest in sess.moves))
+        finally:
+            mod.IMAPSession = orig
+
+    def test_load_panels_hides_stale_grey_items_for_blacklisted_sender(self):
+        """规则已改为黑名单的发件人即使还留在灰箱文件夹里，也不在灰箱面板显示。"""
+        mod = __import__("mail_guard.engine", fromlist=["IMAPSession"])
+        orig = mod.IMAPSession
+        sess = FakeSession(self.acc, {})
+        sess.folders["灰箱"] = encode_mutf7("灰箱")
+        sess.folders["验证码箱"] = encode_mutf7("验证码箱")
+        sess.data["INBOX"] = []
+        sess.data["[Gmail]/Spam"] = []
+        sess.data["灰箱"] = [
+            ("302", build_raw_mail("temu@x.com", "Sale", "hi")),
+            ("303", build_raw_mail("other@x.com", "Other", "hi")),
+        ]
+        self.s.set_rule("temu@x.com", config.CAT_BLACK)
+        mod.IMAPSession = lambda a, s: sess
+        try:
+            panels = self.engine.load_panels()
+            self.assertEqual([m.sender for m in panels[config.PANEL_GREY]], ["other@x.com"])
+        finally:
+            mod.IMAPSession = orig
+
+
+    def test_panels_cache_restores_without_network_and_honors_rules(self):
+        """重启后可从本地缓存秒开面板；缓存恢复时同样按最新名单过滤灰箱。"""
+        mod = __import__("mail_guard.engine", fromlist=["IMAPSession"])
+        orig = mod.IMAPSession
+        sess = FakeSession(self.acc, {})
+        sess.folders["灰箱"] = encode_mutf7("灰箱")
+        sess.folders["验证码箱"] = encode_mutf7("验证码箱")
+        sess.data["INBOX"] = []
+        sess.data["[Gmail]/Spam"] = []
+        sess.data["灰箱"] = [
+            ("302", build_raw_mail("temu@x.com", "Sale", "hi")),
+            ("303", build_raw_mail("other@x.com", "Other", "hi")),
+        ]
+        mod.IMAPSession = lambda a, s: sess
+        try:
+            self.engine.load_panels()
+        finally:
+            mod.IMAPSession = orig
+        # 新引擎不联网，直接读缓存
+        eng2 = Engine(self.s, lambda *a: None, lambda *a: None, lambda *a: None, lambda *a: None)
+        cached = eng2.load_cached_panels()
+        self.assertIsNotNone(cached)
+        self.assertEqual({m.sender for m in cached[config.PANEL_GREY]}, {"temu@x.com", "other@x.com"})
+        # 名单改为黑名单后，缓存恢复时灰箱不再出现该发件人
+        self.s.set_rule("temu@x.com", config.CAT_BLACK)
+        eng3 = Engine(self.s, lambda *a: None, lambda *a: None, lambda *a: None, lambda *a: None)
+        cached2 = eng3.load_cached_panels()
+        self.assertEqual([m.sender for m in cached2[config.PANEL_GREY]], ["other@x.com"])
+
+
+
+    def test_parse_copyuid_single_and_multi(self):
+        from mail_guard.imap_client import parse_copyuid
+        self.assertEqual(parse_copyuid([b"[COPYUID 38505 3955 4001] (Success)"], ["3955"]), ["4001"])
+        self.assertEqual(
+            parse_copyuid([b"12 (UID 9) [COPYUID 1 5,6,9 10,11,20]"], ["5", "6", "9"]),
+            ["10", "11", "20"],
+        )
+        self.assertEqual(parse_copyuid([b"done"], ["5"]), [""])
 
 
 class TestIMAPCommands(unittest.TestCase):
@@ -420,7 +564,14 @@ class TestIMAPCommands(unittest.TestCase):
                 def uid(self, cmd, *args):
                     commands.append(("UID", cmd, args))
                     if cmd == "SEARCH":
-                        return ("OK", [" ".join(mails.get(self.current, {})).encode()])
+                        folder = mails.get(self.current, {})
+                        if len(args) >= 2 and args[0] == "FROM":
+                            want = str(args[1]).strip('"').lower()
+                            hits = [u for u, raw in folder.items()
+                                    if parse_message(raw, u).sender == want]
+                        else:
+                            hits = list(folder)
+                        return ("OK", [" ".join(hits).encode()])
                     if cmd == "FETCH":
                         return fake_fetch_response(mails.get(self.current, {}), args[0])
                     return ("OK", [b"done"])
@@ -548,7 +699,14 @@ class TestIMAPCommands(unittest.TestCase):
                 def uid(self, cmd, *args):
                     commands.append(("UID", cmd, args))
                     if cmd == "SEARCH":
-                        return ("OK", [" ".join(mails.get(self.current, {})).encode()])
+                        folder = mails.get(self.current, {})
+                        if len(args) >= 2 and args[0] == "FROM":
+                            want = str(args[1]).strip('"').lower()
+                            hits = [u for u, raw in folder.items()
+                                    if parse_message(raw, u).sender == want]
+                        else:
+                            hits = list(folder)
+                        return ("OK", [" ".join(hits).encode()])
                     if cmd == "FETCH":
                         return fake_fetch_response(mails.get(self.current, {}), args[0])
                     return ("OK", [b"done"])

@@ -345,6 +345,100 @@ class TestIMAPCommands(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_engine_panels_manual_delete_real_commands(self):
+        """汇总读取、手动操作、一键清除均走真实 IMAPSession 命令层。"""
+        import shutil
+        from mail_guard import engine as engine_mod
+        from mail_guard.imap_client import IMAPSession, encode_mutf7
+
+        tmp = tempfile.mkdtemp(prefix="mg_real_panels_")
+        try:
+            storage = Storage(tmp)
+            acc = {"id": "acc1", "provider": "QQ", "alias": "[QQ-账号1]",
+                   "host": "imap.qq.com", "port": 993, "use_ssl": True,
+                   "username": "test@qq.com", "auth_code": "fake", "enabled": True}
+            saved = storage.add_account(acc)
+            aid = saved["id"]
+            storage.set_rule("boss@qq.com", config.CAT_WHITE)
+            code_raw, grey_raw, junk_raw = (encode_mutf7(n) for n in ("验证码箱", "灰箱", "垃圾邮件"))
+
+            mails = {
+                "验证码箱": {"201": build_raw_mail("svc@qq.com", "验证码 654321", "验证码 654321")},
+                "INBOX": {"202": build_raw_mail("boss@qq.com", "工作邮件", "hello")},
+                "灰箱": {"203": build_raw_mail("news@qq.com", " Newsletter ", "hello")},
+                "垃圾邮件": {"204": build_raw_mail("spam@qq.com", "广告", "buy now")},
+            }
+            commands = []
+
+            class FakeConn:
+                def __init__(self):
+                    self.folders = {"INBOX": "INBOX", "垃圾邮件": junk_raw,
+                                    "验证码箱": code_raw, "灰箱": grey_raw}
+                    self.current = "INBOX"
+
+                def list(self, *args):
+                    commands.append(("LIST", args))
+                    return ("OK", [('(\\HasNoChildren) "/" "' + v + '"').encode("ascii")
+                                   for v in self.folders.values()])
+
+                def create(self, name):
+                    commands.append(("CREATE", name))
+                    return ("OK", [b"created"])
+
+                def select(self, name, readonly=False):
+                    commands.append(("SELECT", name))
+                    key = name.strip('"')
+                    disp = next((k for k, v in self.folders.items() if v == key), key)
+                    self.current = disp
+                    return ("OK", [str(len(mails.get(disp, {}))).encode()])
+
+                def uid(self, cmd, *args):
+                    commands.append(("UID", cmd, args))
+                    if cmd == "SEARCH":
+                        return ("OK", [" ".join(mails.get(self.current, {})).encode()])
+                    if cmd == "FETCH":
+                        raw = mails.get(self.current, {}).get(args[0])
+                        return ("OK", [(b"1 (FLAGS () BODY[] {" + str(len(raw)).encode() + b"})", raw)]) if raw else ("OK", [None])
+                    return ("OK", [b"done"])
+
+                def expunge(self):
+                    commands.append(("EXPUNGE",))
+                    return ("OK", [b"done"])
+
+                def logout(self):
+                    return ("OK", [b"bye"])
+
+            orig_connect = IMAPSession.connect
+
+            def fake_connect(self):
+                self.conn = FakeConn()
+                self.refresh_folders()
+
+            IMAPSession.connect = fake_connect
+            logs = []
+            try:
+                eng = Engine(storage, lambda *a: logs.append(a), lambda *a: None, lambda *a: None, lambda *a: None)
+                panels = eng.load_panels()
+                self.assertEqual([i.uid for i in panels[config.PANEL_CODE]], ["201"])
+                self.assertEqual([i.uid for i in panels[config.PANEL_WHITE]], ["202"])
+                self.assertEqual([i.uid for i in panels[config.PANEL_GREY]], ["203"])
+                self.assertEqual([i.uid for i in panels[config.PANEL_JUNK]], ["204"])
+
+                ok = eng.manual_action({"account_id": aid, "folder": "灰箱", "uid": "203",
+                                        "sender": "news@qq.com", "panel": config.PANEL_GREY}, config.CAT_WHITE)
+                self.assertTrue(ok, f"manual_action 失败：{logs}")
+                self.assertEqual(storage.get_rule("news@qq.com"), config.CAT_WHITE)
+                self.assertIn(("UID", "MOVE", ("203", '"INBOX"')), commands)
+
+                n = eng.delete_selected([{"account_id": aid, "folder": "验证码箱", "uid": "201"}])
+                self.assertEqual(n, 1)
+                self.assertIn(("UID", "STORE", ("201", "+FLAGS", r"(\Deleted)")), commands)
+                self.assertIn(("EXPUNGE",), commands)
+            finally:
+                IMAPSession.connect = orig_connect
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
     def test_find_junk_folder_uses_config(self):
         from mail_guard.imap_client import IMAPSession
         sess = IMAPSession({"provider": "QQ"}, {})

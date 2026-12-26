@@ -277,6 +277,80 @@ class TestIMAPCommands(unittest.TestCase):
         self.assertEqual(mapping["INBOX"], "INBOX")
         self.assertEqual(decode_mutf7(mapping["验证码箱"]), "验证码箱")
 
+    def test_engine_with_real_imap_session_commands(self):
+        """用真实 IMAPSession 命令层跑通完整扫描路径，防止出现运行时未定义名/畸形命令。"""
+        import shutil
+        from mail_guard import engine as engine_mod
+        from mail_guard.imap_client import IMAPSession, encode_mutf7
+
+        tmp = tempfile.mkdtemp(prefix="mg_real_session_")
+        try:
+            storage = Storage(tmp)
+            acc = {"id": "acc1", "provider": "QQ", "alias": "[QQ-账号1]",
+                   "host": "imap.qq.com", "port": 993, "use_ssl": True,
+                   "username": "test@qq.com", "auth_code": "fake", "enabled": True}
+            storage.add_account(acc)
+            raw = build_raw_mail("news@qq.com", "今日验证码 123456", "您的验证码是 123456")
+            commands = []
+
+            class FakeConn:
+                def __init__(self):
+                    self.folders = {"INBOX": "INBOX", "垃圾邮件": encode_mutf7("垃圾邮件"),
+                                    "验证码箱": encode_mutf7("验证码箱"), "灰箱": encode_mutf7("灰箱")}
+                    self.current = "INBOX"
+
+                def list(self, *args):
+                    commands.append(("LIST", args))
+                    return ("OK", [('(\\HasNoChildren) "/" "' + raw_name + '"').encode("ascii")
+                                   for raw_name in self.folders.values()])
+
+                def create(self, name):
+                    commands.append(("CREATE", name))
+                    return ("OK", [b"created"])
+
+                def select(self, name, readonly=False):
+                    commands.append(("SELECT", name))
+                    self.current = name
+                    return ("OK", [b"1"])
+
+                def uid(self, cmd, *args):
+                    commands.append(("UID", cmd, args))
+                    if cmd == "SEARCH":
+                        return ("OK", [b"101"])
+                    if cmd == "FETCH":
+                        return ("OK", [(b"1 (FLAGS () BODY[] {" + str(len(raw)).encode() + b"})", raw)])
+                    return ("OK", [b"done"])
+
+                def expunge(self):
+                    commands.append(("EXPUNGE",))
+                    return ("OK", [b"done"])
+
+                def logout(self):
+                    return ("OK", [b"bye"])
+
+            orig_connect = IMAPSession.connect
+
+            def fake_connect(self):
+                self.conn = FakeConn()
+                self.refresh_folders()
+
+            IMAPSession.connect = fake_connect
+            try:
+                eng = Engine(storage, lambda *a: None, lambda *a: None, lambda *a: None, lambda *a: None)
+                eng.scan_account(acc)
+            finally:
+                IMAPSession.connect = orig_connect
+            self.assertIn(("LIST", ()), commands)
+            self.assertIn(("UID", "MOVE", ("101", '"' + encode_mutf7("验证码箱") + '"')), commands)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_find_junk_folder_uses_config(self):
+        from mail_guard.imap_client import IMAPSession
+        sess = IMAPSession({"provider": "QQ"}, {})
+        sess.folders = {"INBOX": "INBOX", "垃圾邮件": "&g0l6P3ux-"}
+        self.assertEqual(sess.find_junk_folder(), "&g0l6P3ux-")
+
     def test_folder_quoting(self):
         from mail_guard.imap_client import IMAPSession
         self.assertEqual(IMAPSession._qfolder("INBOX"), '"INBOX"')

@@ -15,6 +15,8 @@ import time
 from dataclasses import dataclass, field
 from email.utils import parsedate_to_datetime
 
+from . import config
+
 
 class NetworkError(Exception):
     """网络/服务器异常，禁止移动邮件或修改本地名单。"""

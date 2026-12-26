@@ -861,13 +861,15 @@ class BaseDialog(tk.Toplevel):
 
 class AccountDialog(BaseDialog):
     def __init__(self, parent, storage):
-        super().__init__(parent, "账号管理（同类型支持多账号并行）")
+        super().__init__(parent, "账号管理（同类型支持多账号并行）", 880, 660)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"880x660+{max(0, (sw - 880) // 2)}+{max(0, (sh - 700) // 2)}")
         self.storage = storage
         self.editing_id = None
         note = tk.Label(self,
                         text="安全提示：仅填写 QQ 邮箱授权码 / Gmail 应用专用密码 / Yahoo 日本アプリパスワード，"
                              "严禁填写账号登录密码。账号配置保存在本地 JSON 文件中。",
-                        bg="#EFF6FF", fg="#1E40AF", font=FONT, wraplength=730, justify="left", anchor="w")
+                        bg="#EFF6FF", fg="#1E40AF", font=FONT, wraplength=820, justify="left", anchor="w")
         note.pack(fill="x", padx=16, pady=(14, 8), ipadx=10, ipady=6)
 
         form = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
@@ -877,25 +879,41 @@ class AccountDialog(BaseDialog):
         self.var_username = tk.StringVar()
         self.var_auth = tk.StringVar()
         self.var_enabled = tk.BooleanVar(value=True)
-        labels = [("邮箱类型", "provider"), ("账号标识", "alias"), ("邮箱地址", "username"), ("授权码", "auth")]
-        for idx, (title, key) in enumerate(labels):
-            tk.Label(form, text=title, bg=CARD, fg=TEXT, font=FONT_B).grid(row=idx, column=0, sticky="w", padx=12, pady=7)
+
+        fields = [
+            ("邮箱类型", "provider", "请选择邮箱服务商（IMAP 服务器自动匹配）",
+             "选择 QQ / Gmail / Yahoo 日本，同类型可添加多个账号并行使用"),
+            ("账号标识", "alias", "例如：QQ-账号1、Gmail-工作",
+             "自定义备注名，用于在邮件列表中区分同类型的不同账号；留空会自动生成"),
+            ("邮箱地址", "username", "例如：123456@qq.com",
+             "填写完整邮箱地址，作为 IMAP 登录用户名"),
+            ("授权码", "auth", "填写 16 位授权码 / 应用专用密码",
+             "仅填授权码或应用专用密码，严禁填写账号登录密码"),
+        ]
+        for idx, (title, key, placeholder, sub_hint) in enumerate(fields):
+            r = idx * 2
+            tk.Label(form, text=title, bg=CARD, fg=TEXT, font=FONT_B).grid(
+                row=r, column=0, sticky="nw", padx=12, pady=(10, 0))
             if key == "provider":
                 cb = ttk.Combobox(form, textvariable=self.var_provider, values=list(config.PROVIDERS.keys()),
-                                  state="readonly", width=40)
-                cb.grid(row=idx, column=1, sticky="w", pady=7)
+                                  state="readonly", width=54, font=FONT)
+                cb.grid(row=r, column=1, sticky="w", pady=(9, 0))
                 cb.bind("<<ComboboxSelected>>", self.on_provider_changed)
-            elif key == "auth":
-                tk.Entry(form, textvariable=self.var_auth, show="*", width=44, font=FONT).grid(row=idx, column=1, sticky="w", pady=7)
             elif key == "alias":
-                tk.Entry(form, textvariable=self.var_alias, width=44, font=FONT).grid(row=idx, column=1, sticky="w", pady=7)
+                self._make_hinted_entry(form, r, self.var_alias, placeholder, width=56)
+            elif key == "username":
+                self._make_hinted_entry(form, r, self.var_username, placeholder, width=56)
             else:
-                tk.Entry(form, textvariable=self.var_username, width=44, font=FONT).grid(row=idx, column=1, sticky="w", pady=7)
-        self.hint = tk.Label(form, text="", bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9), wraplength=240, justify="left")
-        self.hint.grid(row=3, column=2, sticky="w", padx=8)
+                self._make_hinted_entry(form, r, self.var_auth, placeholder, show="*", width=56)
+            tk.Label(form, text=sub_hint, bg=CARD, fg=MUTED,
+                     font=("Microsoft YaHei UI", 9)).grid(row=r + 1, column=1, sticky="w", padx=2, pady=(3, 2))
+
+        self.hint = tk.Label(form, text="", bg="#F5F8FF", fg="#1E40AF", font=("Microsoft YaHei UI", 9),
+                             wraplength=800, justify="left", anchor="w")
+        self.hint.grid(row=8, column=0, columnspan=2, sticky="ew", padx=12, pady=(6, 10), ipadx=10, ipady=7)
         self.on_provider_changed()
         tk.Checkbutton(form, text="启用此账号", variable=self.var_enabled, bg=CARD, fg=TEXT, font=FONT).grid(
-            row=4, column=1, sticky="w", pady=(2, 10))
+            row=9, column=1, sticky="w", pady=(0, 10))
 
         ops = tk.Frame(self, bg=BG)
         ops.pack(fill="x", padx=16, pady=10)
@@ -906,7 +924,7 @@ class AccountDialog(BaseDialog):
         table_frame = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
         table_frame.pack(fill="both", expand=True, padx=16)
         cols = ("provider", "alias", "username", "auth", "state")
-        self.tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=7)
+        self.tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=6)
         for c, title, w in zip(cols, ("类型", "账号标识", "邮箱地址", "授权码", "状态"), (110, 140, 260, 120, 70)):
             self.tree.heading(c, text=title)
             self.tree.column(c, width=w, anchor="w")
@@ -925,9 +943,43 @@ class AccountDialog(BaseDialog):
                       hover="#1D4ED8", border=PRIMARY, bold=True).pack(side="right", padx=4)
         self.refresh()
 
+    def _make_hinted_entry(self, parent, row, var, placeholder, show=None, width=56):
+        """带灰色占位提示的输入框；占位文字不会写入变量，聚焦输入时自动切换密码掩码。"""
+        ent = tk.Entry(parent, textvariable=var, width=width, font=FONT, fg="#94A3B8")
+
+        def apply_placeholder():
+            if var.get():
+                ent.config(fg=TEXT, show=show or "")
+            elif ent.focus_get() is not ent:
+                ent.delete(0, "end")
+                ent.insert(0, placeholder)
+                ent.config(fg="#94A3B8", show="")
+
+        ent.insert(0, placeholder)
+
+        def on_focus_in(_=None):
+            if not var.get() and ent.get() == placeholder:
+                ent.delete(0, "end")
+            ent.config(fg=TEXT, show=show or "")
+
+        def on_focus_out(_=None):
+            apply_placeholder()
+
+        ent.bind("<FocusIn>", on_focus_in)
+        ent.bind("<FocusOut>", on_focus_out)
+        var.trace_add("write", lambda *_: self.after(0, apply_placeholder))
+        ent.grid(row=row, column=1, sticky="w", pady=(9, 0))
+        return ent
+
     def on_provider_changed(self, _=None):
         p = config.PROVIDERS.get(self.var_provider.get(), config.PROVIDERS["QQ"])
-        self.hint.config(text=f"{p['name']} · {p['host']} · {p['credential_hint']}")
+        guide = {
+            "QQ": "QQ 邮箱网页版 → 设置 → 账号与安全 → IMAP/SMTP 服务 → 开启并生成授权码（16 位，去掉空格）",
+            "Gmail": "Google 账号 → 安全性 → 开启两步验证 → 应用专用密码 → 生成 16 位应用专用密码",
+            "YahooJP": "Yahoo! JAPAN アカウント → セキュリティ → アプリパスワード → 生成（半角英数字）",
+        }.get(self.var_provider.get(), "请到邮箱官网开启 IMAP 并生成应用授权码")
+        self.hint.config(text=f"服务器：{p['host']}:{p['port']}（SSL）  ｜  凭据：{p['credential_hint']}\n"
+                              f"获取方式：{guide}")
 
     def refresh(self):
         for row in self.tree.get_children():

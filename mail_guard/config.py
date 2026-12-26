@@ -85,8 +85,8 @@ PROVIDERS = {
         "port": 993,
         "ssl": True,
         "credential_hint": "谷歌应用专用密码（非登录密码）",
-        "color": "#D93025",
-        "bg_shades": ("#FDECEA", "#FBDAD6", "#FFF5F4"),
+        "color": "#B8860B",
+        "bg_shades": ("#FEF3C7", "#FDE68A", "#FFFBEB"),
         "junk_candidates": ("[Gmail]/Spam", "Spam", "Junk"),
     },
     "YahooJP": {
@@ -99,6 +99,17 @@ PROVIDERS = {
         "color": "#7B3FE4",
         "bg_shades": ("#F2EAFF", "#E6D8FF", "#F9F5FF"),
         "junk_candidates": ("Bulk Mail", "迷惑メール", "Junk", "Spam", "Bulk"),
+    },
+    "HotmailJP": {
+        "name": "Hotmail 日本 (hotmail.co.jp)",
+        "tag": "Hotmail",
+        "host": "imap-mail.outlook.com",
+        "port": 993,
+        "ssl": True,
+        "credential_hint": "微软应用密码（非登录密码）",
+        "color": "#0284C7",
+        "bg_shades": ("#E0F2FE", "#BAE6FD", "#F0F9FF"),
+        "junk_candidates": ("Junk Email", "Junk", "垃圾邮件", "迷惑メール"),
     },
 }
 

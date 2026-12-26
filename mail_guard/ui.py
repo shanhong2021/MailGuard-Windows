@@ -159,7 +159,7 @@ class RoundedButton(tk.Canvas):
 class MailListView(tk.Canvas):
     """自绘邮件列表：支持复选框、账号彩色标签、行选中与滚动。"""
 
-    COLS = (36, 168, 220, 0, 130)  # 0 = stretch
+    COLS = (36, 152, 190, 0, 120)  # 0 = stretch
     HEADERS = ("", "邮箱账号", "发件人", "主题", "时间")
     ROW_H = 38
     HEAD_H = 34
@@ -260,8 +260,10 @@ class MailListView(tk.Canvas):
                                   fill=fg, outline="")
             self.create_text((ax0 + 14 + 5 * len(tag), (y0 + y1) / 2), text=tag,
                              fill="#FFFFFF", font=("Microsoft YaHei UI", 8, "bold"))
-            self.create_text((ax0 + 22 + 10 * len(tag), (y0 + y1) / 2), anchor="w",
-                             text=it.account_label, fill=fg, font=("Microsoft YaHei UI", 9, "bold"))
+            label_x = ax0 + 22 + 10 * len(tag)
+            self.create_text((label_x, (y0 + y1) / 2), anchor="w",
+                             text=self._clip(it.account_label, ax1 - label_x - 6, False),
+                             fill=fg, font=("Microsoft YaHei UI", 9, "bold"))
             # 发件人 / 主题 / 时间
             sender = it.sender_name or it.sender
             self.create_text((bounds[2][0] + 8, (y0 + y1) / 2), anchor="w", text=self._clip(sender, bounds[2][1] - bounds[2][0] - 14, False),
@@ -455,18 +457,23 @@ class App(tk.Tk):
         self.progress_row.pack_forget()
 
         # 账号状态栏
-        strip = tk.Frame(self, bg="#FAFBFE", height=48, highlightthickness=1, highlightbackground=BORDER)
+        strip = tk.Frame(self, bg="#FAFBFE", height=54, highlightthickness=1, highlightbackground=BORDER)
         strip.pack(fill="x")
         strip.pack_propagate(False)
         tk.Label(strip, text="账号状态", bg="#FAFBFE", fg=MUTED, font=FONT_B).pack(side="left", padx=(20, 10))
-        self.chip_canvas = tk.Canvas(strip, bg="#FAFBFE", height=40, highlightthickness=0)
-        self.chip_canvas.pack(side="left", fill="both", expand=True, padx=(0, 16))
+        chip_box = tk.Frame(strip, bg="#FAFBFE")
+        chip_box.pack(side="left", fill="both", expand=True, padx=(0, 16))
+        self.chip_canvas = tk.Canvas(chip_box, bg="#FAFBFE", height=36, highlightthickness=0)
+        self.chip_canvas.pack(side="top", fill="x")
+        chip_scroll = tk.Scrollbar(chip_box, orient="horizontal", command=self.chip_canvas.xview,
+                                   width=10, bg="#FAFBFE", troughcolor="#EEF2F8", bd=0, highlightthickness=0)
+        chip_scroll.pack(side="bottom", fill="x")
         self.chip_frame = tk.Frame(self.chip_canvas, bg="#FAFBFE")
         self.chip_window = self.chip_canvas.create_window((0, 0), window=self.chip_frame, anchor="nw")
         self.chip_frame.bind("<Configure>", lambda _=None: self.chip_canvas.configure(
             scrollregion=self.chip_frame.bbox("all")))
         self.chip_canvas.bind("<MouseWheel>", lambda e: self.chip_canvas.xview_scroll(-1 * (e.delta // 120), "units"))
-        self.chip_canvas.configure(xscrollcommand=lambda *a: None)
+        self.chip_canvas.configure(xscrollcommand=chip_scroll.set)
 
         # 主体
         body = tk.Frame(self, bg=BG)
@@ -526,14 +533,18 @@ class App(tk.Tk):
                                    font=("Microsoft YaHei UI", 8))
         self.clear_hint.pack(side="left")
 
-        # 邮件列表
-        self.mail_list = MailListView(right, on_select=self.on_row_selected,
+        # 邮件列表（上）与 预览/日志（下）：分隔条可上下拖动
+        main_pane = tk.PanedWindow(right, orient="vertical", bg=BG,
+                                   sashwidth=8, sashrelief="flat", sashcursor="sb_v_double_arrow")
+        main_pane.pack(fill="both", expand=True, pady=(2, 0))
+        list_holder = tk.Frame(main_pane, bg=BG)
+        self.mail_list = MailListView(list_holder, on_select=self.on_row_selected,
                                       on_toggle_check=self._on_check_changed)
-        self.mail_list.pack(fill="both", expand=True)
+        main_pane.add(list_holder, stretch="always")
 
-        # 预览 + 日志
-        bottom = tk.PanedWindow(right, orient="horizontal", bg=BG, sashwidth=6, sashrelief="flat")
-        bottom.pack(fill="both", expand=True, pady=(10, 0))
+        # 预览 + 日志：分隔条可左右拖动，默认预览占约 68%
+        bottom = tk.PanedWindow(main_pane, orient="horizontal", bg=BG,
+                                sashwidth=8, sashrelief="flat", sashcursor="sb_h_double_arrow")
         preview_frame = tk.LabelFrame(bottom, text=" 邮件预览（简短正文） ", bg=CARD, fg="#334155",
                                       font=FONT_B, highlightthickness=1, highlightbackground=BORDER, bd=0)
         self.preview = tk.Text(preview_frame, wrap="word", bg=CARD, fg=TEXT, font=FONT,
@@ -553,6 +564,14 @@ class App(tk.Tk):
         log_clear.pack(anchor="e", padx=8, pady=(0, 6))
         bottom.add(preview_frame, stretch="always")
         bottom.add(log_frame, stretch="always")
+        main_pane.add(bottom, stretch="always")
+
+        def _init_panes(_=None):
+            if main_pane.winfo_width() > 100:
+                main_pane.sash_place(0, 0, int(main_pane.winfo_height() * 0.50))
+            if bottom.winfo_width() > 100:
+                bottom.sash_place(0, int(bottom.winfo_width() * 0.68), 0)
+        self.after(250, _init_panes)
 
         # 底部状态栏
         self.status_label = tk.Label(self, text="准备就绪", bg="#E8EEF9", fg=MUTED,
@@ -625,7 +644,7 @@ class App(tk.Tk):
         shades = self.engine.account_shades()
         self._make_filter_chip("全部账号", None)
         if not self.active_accounts:
-            tk.Label(self.chip_frame, text="暂无账号 — 请在【账号管理】中添加 QQ / Gmail / Yahoo 日本邮箱（仅授权码）",
+            tk.Label(self.chip_frame, text="暂无账号 — 请在【账号管理】中添加 QQ / Gmail / Yahoo 日本 / Hotmail 日本邮箱（仅授权码）",
                      bg="#FAFBFE", fg="#94A3B8", font=("Microsoft YaHei UI", 9)).pack(side="left", padx=6)
         else:
             for acc in self.active_accounts:
@@ -649,22 +668,44 @@ class App(tk.Tk):
         state = self.online_status.get(acc["id"], "offline")
         if not acc.get("enabled", True):
             state = "disabled"
+        active = self.account_filter == acc["id"]
         dot = "#10B981" if state == "online" else ("#94A3B8" if state == "disabled" else "#EF4444")
         state_text = "在线" if state == "online" else ("已停用" if state == "disabled" else "断开")
-        chip = tk.Frame(self.chip_frame, bg=bg, highlightthickness=1, highlightbackground=fg, padx=8, pady=2)
-        tk.Label(chip, text="●", bg=bg, fg=dot, font=("Microsoft YaHei UI", 8)).pack(side="left", padx=(0, 5))
+        chip = tk.Frame(self.chip_frame, bg=bg,
+                        highlightthickness=2 if active else 1,
+                        highlightbackground=PRIMARY if active else fg, padx=8, pady=2)
+        children = []
+        for text, color, font in (
+            ("●", dot, ("Microsoft YaHei UI", 8)),
+            ("✓ " if active else "", fg, ("Microsoft YaHei UI", 9, "bold")),
+        ):
+            lbl = tk.Label(chip, text=text, bg=bg, fg=color, font=font)
+            lbl.pack(side="left", padx=(0, 2 if not text else 5))
+            children.append(lbl)
         tag = config.PROVIDERS.get(acc.get("provider", "QQ"), {}).get("tag", acc["provider"])
-        tk.Label(chip, text=tag, bg=fg, fg="white", font=("Microsoft YaHei UI", 8, "bold"), padx=4).pack(side="left", padx=(0, 6))
-        tk.Label(chip, text=self.engine.account_label(acc), bg=bg, fg=fg,
-                 font=("Microsoft YaHei UI", 9, "bold")).pack(side="left", padx=(0, 6))
-        tk.Label(chip, text=state_text, bg=bg, fg=dot, font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(0, 6))
+        lbl = tk.Label(chip, text=tag, bg=fg, fg="white", font=("Microsoft YaHei UI", 8, "bold"), padx=4)
+        lbl.pack(side="left", padx=(0, 6))
+        children.append(lbl)
+        lbl = tk.Label(chip, text=self.engine.account_label(acc), bg=bg, fg=fg,
+                       font=("Microsoft YaHei UI", 9, "bold"))
+        lbl.pack(side="left", padx=(0, 6))
+        children.append(lbl)
+        lbl = tk.Label(chip, text=state_text + (" · 筛选中" if active else ""), bg=bg, fg=dot,
+                       font=("Microsoft YaHei UI", 9))
+        lbl.pack(side="left", padx=(0, 6))
+        children.append(lbl)
         if acc.get("enabled", True):
             btn = RoundedButton(chip, "重连", lambda aid=acc["id"]: self.worker.submit(("scan_account", aid)),
                                 width=46, height=22, fg="#475569", bg="#FFFFFF", hover="#F1F5F9",
                                 border="#CBD5E1", radius=6, font_size=8)
             btn.pack(side="left")
+            # 点重连时也同步切换到该账号
+            btn.bind("<Button-1>", lambda _=None, aid=acc["id"], b=btn: (b._click(), self.set_account_filter(aid)))
         chip.pack(side="left", padx=4, pady=4)
-        chip.bind("<Button-1>", lambda _=None, aid=acc["id"]: self.set_account_filter(aid))
+        # Tkinter 事件不会从子 Label 冒泡到父 Frame，必须逐个绑定，否则点文字无法切换账号
+        for w in [chip] + children:
+            w.configure(cursor="hand2")
+            w.bind("<Button-1>", lambda _=None, aid=acc["id"]: self.set_account_filter(aid))
 
     def set_account_filter(self, account_id):
         self.account_filter = None if account_id == self.account_filter else account_id
@@ -1000,6 +1041,7 @@ class AccountDialog(BaseDialog):
             "QQ": "QQ 邮箱网页版 → 设置 → 账号与安全 → IMAP/SMTP 服务 → 开启并生成授权码（16 位，去掉空格）",
             "Gmail": "Google 账号 → 安全性 → 开启两步验证 → 应用专用密码 → 生成 16 位应用专用密码",
             "YahooJP": "Yahoo! JAPAN アカウント → セキュリティ → アプリパスワード → 生成（半角英数字）",
+            "HotmailJP": "account.microsoft.com/security → セキュリティ → 2段階認証をオン → アプリパスワード → 生成（16 位，去掉空格）",
         }.get(self.var_provider.get(), "请到邮箱官网开启 IMAP 并生成应用授权码")
         self.hint.config(text=f"服务器：{p['host']}:{p['port']}（SSL）  ｜  凭据：{p['credential_hint']}\n"
                               f"获取方式：{guide}")

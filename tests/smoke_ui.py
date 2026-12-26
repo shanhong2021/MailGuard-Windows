@@ -4,6 +4,7 @@ import os
 import shutil
 import sys
 import tempfile
+import tkinter as tk
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -13,8 +14,8 @@ from mail_guard.storage import Storage
 from mail_guard.ui import AccountDialog, App, PANEL_BUTTONS
 
 
-def fake_item(panel: str) -> MailItem:
-    return MailItem(key="k1", account_id="a1", account_label="测试账号", provider="QQ",
+def fake_item(panel: str, account_id: str = "a1", provider: str = "QQ") -> MailItem:
+    return MailItem(key=f"k-{account_id}", account_id=account_id, account_label="测试账号", provider=provider,
                     shade=0, panel=panel, folder="INBOX", uid="1", sender="a@example.com",
                     sender_name="", subject="测试邮件", date_str="2026-12-26 10:00", snippet="")
 
@@ -74,6 +75,29 @@ def main():
             mb.askyesno = orig
         assert len(storage.get_accounts()) == 0, "账号未被删除"
         dlg.destroy()
+
+        # 顶部账号标签：点击标签内文字/标签也应立即切换该账号筛选
+        storage.add_account({"provider": "QQ", "alias": "QQ-甲", "username": "q1@qq.com",
+                             "auth_code": "1234567890abcdef", "enabled": True})
+        gmail_acc = storage.add_account({"provider": "Gmail", "alias": "Gmail-乙",
+                                         "username": "g@gmail.com", "auth_code": "1234567890abcdef",
+                                         "enabled": True})
+        app.refresh_account_bar()
+        app.current_items[config.PANEL_WHITE] = [
+            fake_item(config.PANEL_WHITE, "q1", "QQ"),
+            fake_item(config.PANEL_WHITE, gmail_acc["id"], "Gmail"),
+        ]
+        app.switch_panel(config.PANEL_WHITE)
+        target_lbl = None
+        for chip in app.chip_frame.winfo_children():
+            for sub in chip.winfo_children():
+                if isinstance(sub, tk.Label) and "Gmail-乙" in sub.cget("text"):
+                    target_lbl = sub
+        assert target_lbl is not None, "Gmail 账号标签缺失"
+        target_lbl.event_generate("<Button-1>")
+        assert app.account_filter == gmail_acc["id"], "点击账号标签文字未切换筛选"
+        assert [i.account_id for i in app._visible_items()] == [gmail_acc["id"]]
+        assert "HotmailJP" in config.PROVIDERS, "Hotmail 日本预设缺失"
         app.on_close()
         print("UI_SMOKE_OK")
     finally:

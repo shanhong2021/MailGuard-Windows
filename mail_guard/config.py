@@ -87,7 +87,8 @@ PROVIDERS = {
         "credential_hint": "谷歌应用专用密码（非登录密码）",
         "color": "#B8860B",
         "bg_shades": ("#FEF3C7", "#FDE68A", "#FFFBEB"),
-        "junk_candidates": ("[Gmail]/Spam", "Spam", "Junk"),
+        "junk_candidates": ("[Gmail]/Spam", "[Gmail]/垃圾邮件", "[Gmail]/迷惑メール",
+                            "[Gmail]/スパム", "Spam", "Junk", "垃圾邮件", "迷惑メール"),
     },
     "YahooJP": {
         "name": "Yahoo 日本",
@@ -116,6 +117,9 @@ PROVIDERS = {
 GENERIC_JUNK_CANDIDATES = (
     "Junk", "Spam", "Junk Email", "Bulk Mail", "垃圾邮件", "垃圾箱", "迷惑メール", "Bulk",
 )
+
+# 模糊回退关键词：兼容 Gmail 中文/日文界面如「[Gmail]/垃圾邮件」「[Gmail]/迷惑メール」
+JUNK_HINTS = ("spam", "junk", "垃圾邮件", "迷惑メール", "スパム", "bulk")
 
 # 默认容错参数
 DEFAULT_SETTINGS = {

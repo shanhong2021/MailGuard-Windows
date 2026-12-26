@@ -191,11 +191,40 @@ class MailListView(tk.Canvas):
             x += cw
         return bounds
 
-    def set_items(self, items: list):
+    @staticmethod
+    def same_item(a, b) -> bool:
+        # 实时归类时同一封邮件的 UID 可能因 MOVE 变化，按内容特征也能认出是同一封
+        return (a.key == b.key or
+                (a.account_id, a.sender, a.subject, a.date_str) ==
+                (b.account_id, b.sender, b.subject, b.date_str))
+
+    def set_items(self, items: list, keep_state: bool = False):
+        old_items, old_selected, old_checked = self.items, self.selected, self.checked
+        scroll = self.yview()[0] if keep_state else 0.0
         self.items = items
         self.selected = -1
-        self.checked.clear()
-        self.yview_moveto(0)
+        self.checked = set()
+        if keep_state:
+            keys = {it.key: i for i, it in enumerate(items)}
+            identities: dict[tuple, list[int]] = {}
+            for i, it in enumerate(items):
+                identities.setdefault((it.account_id, it.sender, it.subject, it.date_str), []).append(i)
+
+            def locate(old, old_idx: int) -> int:
+                if old.key in keys:
+                    return keys[old.key]
+                candidates = identities.get((old.account_id, old.sender, old.subject, old.date_str), [])
+                if len(candidates) == 1:
+                    return candidates[0]
+                if candidates:
+                    return min(candidates, key=lambda i: abs(i - old_idx))
+                return -1
+
+            if 0 <= old_selected < len(old_items):
+                self.selected = locate(old_items[old_selected], old_selected)
+            self.checked = {idx for i in old_checked if 0 <= i < len(old_items)
+                            for idx in [locate(old_items[i], i)] if idx >= 0}
+        self.yview_moveto(scroll)
         self.redraw()
 
     def toggle_all(self, checked: bool):
@@ -613,9 +642,7 @@ class App(tk.Tk):
             self.refresh_account_bar()
             self._update_status_message()
         self.btn_refresh.set_enabled(not busy)
-        self.btn_clear.set_enabled(self._can_clear() and len(self.mail_list.checked_indices()) > 0)
-        for b in self.action_buttons.values():
-            b.set_enabled(not busy and self.mail_list.selected >= 0)
+        self._refresh_buttons()
 
     def on_status(self, account_id, state):
         if self.online_status.get(account_id) != state:
@@ -809,7 +836,7 @@ class App(tk.Tk):
         for p in config.PANELS:
             label = config.PANEL_TITLES[p]
             self.nav_buttons[p].set_text(f"{label}    {len(self.current_items[p])}")
-        self._render_table()
+        self._render_table(keep_selection=True)
 
     def _visible_items(self):
         items = self.current_items.get(self.current_panel, [])
@@ -820,21 +847,29 @@ class App(tk.Tk):
             return [it for it in items if it.account_id == self.account_filter]
         return items
 
-    def _render_table(self):
+    def _render_table(self, keep_selection: bool = False):
         items = self._visible_items()
         self.panel_count.config(text=f"{len(items)} 封")
-        self.mail_list.set_items(items)
-        self.preview.config(state="normal")
-        self.preview.delete("1.0", "end")
-        self.preview.config(state="disabled")
-        self.var_select_all.set(False)
+        prev_item = None
+        if keep_selection and 0 <= self.mail_list.selected < len(self.mail_list.items):
+            prev_item = self.mail_list.items[self.mail_list.selected]
+        self.mail_list.set_items(items, keep_state=keep_selection)
+        still_same = (prev_item is not None and 0 <= self.mail_list.selected < len(items)
+                      and self.mail_list.same_item(prev_item, items[self.mail_list.selected]))
+        if not still_same:
+            self.preview.config(state="normal")
+            self.preview.delete("1.0", "end")
+            self.preview.config(state="disabled")
+        if not keep_selection:
+            self.var_select_all.set(False)
         self._refresh_buttons()
 
     def _refresh_buttons(self):
         has_sel = self.mail_list.selected >= 0
+        # 后台同步期间也允许人工分类：Worker 为单线程队列，点击后排队串行执行，不会冲突
         self.btn_clear.set_enabled(self._can_clear() and len(self.mail_list.checked_indices()) > 0)
         for b in self.action_buttons.values():
-            b.set_enabled(not self._busy and has_sel)
+            b.set_enabled(has_sel)
 
     def _on_check_changed(self):
         self.btn_clear.set_enabled(self._can_clear() and len(self.mail_list.checked_indices()) > 0)

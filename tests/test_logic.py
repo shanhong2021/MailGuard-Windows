@@ -130,6 +130,15 @@ class TestStorage(unittest.TestCase):
         self.s.import_lists(backup, "replace")
         self.assertEqual(self.s.get_rules(), {"a@x.com": "code", "b@x.com": "white", "c@x.com": "grey"})
 
+    def test_junk_folder_localized_gmail(self):
+        """Gmail 中文/日文界面的原生垃圾箱名也能识别，不再提示未找到。"""
+        from mail_guard.imap_client import IMAPSession
+        for folder_name in ("[Gmail]/垃圾邮件", "[Gmail]/迷惑メール", "[Gmail]/スパム", "[Gmail]/Spam"):
+            sess = IMAPSession.__new__(IMAPSession)
+            sess.account = {"provider": "Gmail"}
+            sess.folders = {"INBOX": "INBOX", "[Gmail]/所有邮件": "&all-", folder_name: "&junk-"}
+            self.assertEqual(sess.find_junk_folder(), "&junk-", folder_name)
+
     def test_uid_tracking(self):
         self.assertFalse(self.s.is_uid_processed("acc1", "INBOX", "100"))
         self.s.mark_uid_processed("acc1", "INBOX", "100")

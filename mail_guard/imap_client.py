@@ -420,6 +420,11 @@ class IMAPSession:
         for cand in config.GENERIC_JUNK_CANDIDATES:
             if cand.lower() in lowered:
                 return self.folders[lowered[cand.lower()]]
+        # 模糊回退：兼容 Gmail 中文/日文界面的「[Gmail]/垃圾邮件」「[Gmail]/迷惑メール」等
+        for name, raw in self.folders.items():
+            low = name.lower()
+            if any(hint in low for hint in config.JUNK_HINTS):
+                return raw
         return None
 
     def select(self, folder_name: str) -> int:

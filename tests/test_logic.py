@@ -230,7 +230,7 @@ class TestEngine(unittest.TestCase):
         sess.fail_on_move = True
         mod.IMAPSession = lambda a, s: sess
         try:
-            item = {"account_id": self.acc["id"], "folder": "INBOX", "uid": "1", "sender": "code@x.com", "panel": "white"}
+            item = {"account_id": self.acc["id"], "folder": "灰箱", "uid": "1", "sender": "code@x.com", "panel": "grey"}
             ok = self.engine.manual_action(item, config.CAT_WHITE)
             self.assertFalse(ok)
             self.assertIsNone(self.s.get_rule("code@x.com"))
@@ -480,6 +480,78 @@ class TestIMAPCommands(unittest.TestCase):
             self.assertEqual(attempts, ["lili@yahoo.co.jp", "lili"])
         finally:
             imaplib.IMAP4_SSL = orig
+
+
+    def test_manual_action_regroups_same_sender_across_panels(self):
+        """人工加入某分类时，同一发件人在其它面板的现有邮件也一并归拢。"""
+        import shutil
+        from mail_guard.engine import Engine
+        from mail_guard.imap_client import IMAPSession, encode_mutf7
+
+        tmp = tempfile.mkdtemp(prefix="mg_regroup_")
+        try:
+            storage = Storage(tmp)
+            acc = {"id": "acc1", "provider": "QQ", "alias": "[QQ-账号1]",
+                   "host": "imap.qq.com", "port": 993, "use_ssl": True,
+                   "username": "test@qq.com", "auth_code": "fake", "enabled": True}
+            aid = storage.add_account(acc)["id"]
+            code_raw, grey_raw, junk_raw = (encode_mutf7(n) for n in ("验证码箱", "灰箱", "垃圾邮件"))
+            mails = {
+                "验证码箱": {"301": build_raw_mail("news@qq.com", "验证码 111111", "code")},
+                "灰箱": {"302": build_raw_mail("NEWS@qq.com", "活动通知", "hello"),
+                        "303": build_raw_mail("other@qq.com", "其他邮件", "hi")},
+                "垃圾邮件": {"304": build_raw_mail("news@qq.com", "广告", "buy now")},
+                "INBOX": {},
+            }
+            commands, logs = [], []
+
+            class FakeConn:
+                def __init__(self):
+                    self.folders = {"INBOX": "INBOX", "垃圾邮件": junk_raw,
+                                    "验证码箱": code_raw, "灰箱": grey_raw}
+                    self.current = "INBOX"
+
+                def list(self, *args):
+                    commands.append(("LIST", args))
+                    return ("OK", [('(\\HasNoChildren) "/" "' + v + '"').encode("ascii")
+                                   for v in self.folders.values()])
+
+                def select(self, name, readonly=False):
+                    key = name.strip('"')
+                    self.current = next((k for k, v in self.folders.items() if v == key), key)
+                    return ("OK", [str(len(mails.get(self.current, {}))).encode()])
+
+                def uid(self, cmd, *args):
+                    commands.append(("UID", cmd, args))
+                    if cmd == "SEARCH":
+                        return ("OK", [" ".join(mails.get(self.current, {})).encode()])
+                    if cmd == "FETCH":
+                        raw = mails.get(self.current, {}).get(args[0])
+                        return ("OK", [(b"1 (FLAGS () BODY[] {" + str(len(raw)).encode() + b"})", raw)]) if raw else ("OK", [None])
+                    return ("OK", [b"done"])
+
+                def logout(self):
+                    return ("OK", [b"bye"])
+
+            orig_connect = IMAPSession.connect
+            IMAPSession.connect = lambda self: setattr(self, "conn", FakeConn()) or self.refresh_folders()
+            try:
+                eng = Engine(storage, lambda *a: logs.append(a), lambda *a: None,
+                             lambda *a: None, lambda *a: None)
+                eng.load_panels()
+                ok = eng.manual_action({"account_id": aid, "folder": "灰箱", "uid": "302",
+                                        "sender": "news@qq.com", "panel": config.PANEL_GREY},
+                                       config.CAT_WHITE)
+                self.assertTrue(ok, f"manual_action 失败：{logs}")
+                self.assertEqual(storage.get_rule("news@qq.com"), config.CAT_WHITE)
+                for uid in ("301", "302", "304"):
+                    self.assertIn(("UID", "MOVE", (uid, '"INBOX"')), commands)
+                self.assertNotIn(("UID", "MOVE", ("303", '"INBOX"')), commands)
+                self.assertTrue(any("共归拢 3 封" in str(log) for log in logs))
+            finally:
+                IMAPSession.connect = orig_connect
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

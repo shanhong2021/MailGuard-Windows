@@ -8,8 +8,15 @@ import tempfile
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from mail_guard import config
+from mail_guard.engine import MailItem
 from mail_guard.storage import Storage
 from mail_guard.ui import AccountDialog, App, PANEL_BUTTONS
+
+
+def fake_item(panel: str) -> MailItem:
+    return MailItem(key="k1", account_id="a1", account_label="测试账号", provider="QQ",
+                    shade=0, panel=panel, folder="INBOX", uid="1", sender="a@example.com",
+                    sender_name="", subject="测试邮件", date_str="2026-12-26 10:00", snippet="")
 
 
 def main():
@@ -26,10 +33,16 @@ def main():
             app.update()
             visible = {c for c, b in app.action_buttons.items() if b.winfo_manager()}
             assert visible == set(cats), f"{panel}: {visible} != {set(cats)}"
-            assert bool(app.btn_clear.winfo_manager()) == (panel in (config.PANEL_CODE, config.PANEL_GREY))
-            if app.btn_clear.winfo_manager():
-                assert app.btn_clear.winfo_rootx() + app.btn_clear.winfo_width() < app.winfo_rootx() + app.winfo_width()
-                assert app.btn_clear.winfo_rooty() + app.btn_clear.winfo_height() < app.winfo_rooty() + app.winfo_height()
+            # 删除按钮在所有面板保持可见且位置固定；垃圾箱仅禁用，不允许一键清空
+            assert bool(app.btn_clear.winfo_manager()), f"{panel}: 删除按钮不可见"
+            assert app.btn_clear.winfo_rootx() + app.btn_clear.winfo_width() < app.winfo_rootx() + app.winfo_width()
+            assert app.btn_clear.winfo_rooty() + app.btn_clear.winfo_height() < app.winfo_rooty() + app.winfo_height()
+            app.current_items[panel] = [fake_item(panel), fake_item(panel)]
+            app._render_table()
+            app.var_select_all.set(True)
+            app.on_select_all()
+            assert app.btn_clear._enabled == (panel in (config.PANEL_CODE, config.PANEL_WHITE, config.PANEL_GREY)), \
+                f"{panel}: 全选后删除按钮状态不正确"
         app.append_log("error", "[QQ-账号1]", "网络异常测试")
         assert "网络异常测试" in app.log_text.get("1.0", "end")
 

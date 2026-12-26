@@ -45,6 +45,7 @@ class Engine:
         self.progress = emit_progress
         self.status = emit_status
         self.panels_ready = emit_panels
+        self._last_panels: dict[str, list[MailItem]] = {}
 
     # ---------- 账号展示信息 ----------
     def enabled_accounts(self) -> list[dict]:
@@ -212,6 +213,7 @@ class Engine:
 
         for panel in config.PANELS:
             result[panel].sort(key=lambda x: (x.date_str, int(x.uid) if x.uid.isdigit() else 0), reverse=True)
+        self._last_panels = result
         self.panels_ready(result)
         return result
 
@@ -236,6 +238,7 @@ class Engine:
 
     # ---------- 手动操作 ----------
     def manual_action(self, item: dict, target_category: str) -> bool:
+        """加入某分类时，把同一发件人在所有账号/面板中的现有邮件一并归拢到目标分类。"""
         account = self.storage.get_account(item["account_id"])
         if not account:
             self.log("error", "系统", "找不到对应账号，操作取消")
@@ -247,39 +250,73 @@ class Engine:
         from_junk = item.get("panel") == config.PANEL_JUNK
         old_rule = self.storage.get_rule(sender)
         settings = self._settings()
+        short = config.CATEGORY_SHORT[target_category]
 
+        # 先排当前这封，再把最近一次汇总中同一发件人的邮件按 账号 -> 文件夹 分组
+        plan: dict[str, dict[str, list[str]]] = {}
+        plan.setdefault(item["account_id"], {}).setdefault(source_folder, []).append(uid)
+        if sender:
+            for panel_items in self._last_panels.values():
+                for m in panel_items:
+                    if (m.sender or "").strip().lower() != sender:
+                        continue
+                    uids = plan.setdefault(m.account_id, {}).setdefault(m.folder, [])
+                    if str(m.uid) not in uids:
+                        uids.append(str(m.uid))
+
+        moved: list[tuple[str, str, str]] = []
+        dest_names: list[str] = []
+        acc_id, acc_label = item["account_id"], label
         try:
-            with IMAPSession(account, settings) as session:
-                self.status(account["id"], "online")
-                dest_raw, dest_name = self._folder_for_category(session, target_category)
-                if not dest_raw:
-                    raise NetworkError("未找到该账号的原生垃圾箱，无法移动（不新建文件夹）")
-                session.select(source_folder)
-                session.move_uid(uid, dest_raw)
+            for acc_id, by_folder in plan.items():
+                acc = self.storage.get_account(acc_id)
+                if not acc or not acc.get("enabled", True):
+                    continue
+                acc_label = self.account_label(acc)
+                with IMAPSession(acc, settings) as session:
+                    self.status(acc_id, "online")
+                    dest_raw, dest_name = self._folder_for_category(session, target_category)
+                    if not dest_raw:
+                        raise NetworkError("未找到该账号的原生垃圾箱，无法移动（不新建文件夹）")
+                    if dest_name not in dest_names:
+                        dest_names.append(dest_name)
+                    for folder, uids in by_folder.items():
+                        if session.folders.get(folder, folder) == dest_raw:
+                            continue
+                        session.select(folder)
+                        for u in uids:
+                            session.move_uid(u, dest_raw)
+                            moved.append((acc_id, folder, u))
         except NetworkError as exc:
-            self.status(account["id"], "offline")
-            self.log("error", label, f"手动【加入{config.CATEGORY_SHORT[target_category]}】失败，未移动邮件且未修改名单：{exc}")
+            self.status(acc_id, "offline")
+            self.log("error", acc_label,
+                     f"手动【加入{short}】失败，未修改名单"
+                     + (f"（已有 {len(moved)} 封邮件移动成功）" if moved else "（未移动邮件）")
+                     + f"：{exc}")
             return False
         except Exception as exc:
-            self.status(account["id"], "offline")
-            self.log("error", label, f"手动操作异常，未移动邮件且未修改名单：{exc}")
+            self.status(acc_id, "offline")
+            self.log("error", acc_label, f"手动操作异常，未修改名单：{exc}")
             return False
 
-        # 仅在移动成功后覆盖全局名单
+        # 仅在全部移动成功后覆盖全局名单
         if from_junk and old_rule == config.CAT_BLACK:
             self.storage.remove_rule(sender)
             self.log("info", label, f"先从黑名单移除发件人：{sender}")
         self.storage.set_rule(sender, target_category)
-        self.storage.mark_uid_processed(account["id"], source_folder, uid)
+        for acc_id, folder, u in moved:
+            self.storage.mark_uid_processed(acc_id, folder, u)
+        dest_text = " / ".join(dest_names) if dest_names else "目标文件夹"
+        suffix = f"，共归拢 {len(moved)} 封同发件人邮件" if len(moved) > 1 else ""
         self.log(
             "info",
             label,
-            f"手动操作【加入{config.CATEGORY_SHORT[target_category]}】｜{sender}｜"
-            f"名单 {old_rule or '无'} → {target_category}｜邮件移至 {dest_name}",
+            f"手动操作【加入{short}】｜{sender}｜"
+            f"名单 {old_rule or '无'} → {target_category}｜移至 {dest_text}{suffix}",
         )
         return True
 
-    # ---------- 一键清除（仅码箱/灰箱） ----------
+    # ---------- 一键清除（码箱/白箱/灰箱，垃圾箱除外） ----------
     def delete_selected(self, items: list[dict]) -> int:
         if not items:
             return 0

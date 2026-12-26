@@ -30,6 +30,9 @@ PANEL_BUTTONS = {
     config.PANEL_JUNK: (config.CAT_WHITE, config.CAT_GREY, config.CAT_CODE),
 }
 
+# 码箱 / 白箱 / 灰箱均支持勾选后一键永久清除；垃圾箱禁止一键清空
+CLEARABLE_PANELS = (config.PANEL_CODE, config.PANEL_WHITE, config.PANEL_GREY)
+
 CAT_STYLE = {
     config.CAT_CODE: ("#4F46E5", "#EEF2FF"),
     config.CAT_WHITE: ("#0D9488", "#E6F7F4"),
@@ -386,8 +389,11 @@ class App(tk.Tk):
         focus = self.focus_get()
         if isinstance(focus, (tk.Text, tk.Entry, ttk.Entry)):
             return
-        if not self._busy and self.btn_clear.winfo_manager():
+        if self._can_clear() and len(self.mail_list.checked_indices()) > 0:
             self.on_delete_selected()
+
+    def _can_clear(self) -> bool:
+        return not self._busy and self.current_panel in CLEARABLE_PANELS
 
     def _sync_android_release(self):
         """后台静默同步安卓最新版本；手机端发新版后电脑版二维码自动跟随更新。"""
@@ -478,7 +484,7 @@ class App(tk.Tk):
             self.nav_buttons[panel] = b
         tip = tk.Label(
             nav,
-            text="规则说明\n• 自动仅识别验证码\n• 其余新邮件自动进灰箱\n• 码箱 / 灰箱人工管理\n• 一键清除需二次确认\n• 垃圾箱不支持一键清空",
+            text="规则说明\n• 自动仅识别验证码\n• 其余新邮件自动进灰箱\n• 勾选后可一键清除（Delete 键）\n• 一键清除需二次确认\n• 垃圾箱不支持一键清空",
             bg="#F8FAFD", fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left", anchor="w",
         )
         tip.pack(fill="x", padx=12, pady=(20, 12), ipadx=8, ipady=8)
@@ -515,8 +521,9 @@ class App(tk.Tk):
         self.btn_clear = RoundedButton(toolbar, "一键清除选中邮件", self.on_delete_selected, width=152, height=32,
                                        fg="white", bg="#DC2626", hover="#B91C1C", border="#DC2626", bold=True, font_size=9)
         self.btn_clear.pack(side="left", padx=(4, 8))
-        tk.Label(toolbar, text="（Delete 键）", bg=CARD, fg="#94A3B8",
-                 font=("Microsoft YaHei UI", 8)).pack(side="left")
+        self.clear_hint = tk.Label(toolbar, text="（Delete 键）", bg=CARD, fg="#94A3B8",
+                                   font=("Microsoft YaHei UI", 8))
+        self.clear_hint.pack(side="left")
 
         # 邮件列表
         self.mail_list = MailListView(right, on_select=self.on_row_selected,
@@ -581,8 +588,7 @@ class App(tk.Tk):
             self.refresh_account_bar()
             self._update_status_message()
         self.btn_refresh.set_enabled(not busy)
-        self.btn_clear.set_enabled(not busy and self.current_panel in (config.PANEL_CODE, config.PANEL_GREY)
-                                   and len(self.mail_list.checked_indices()) > 0)
+        self.btn_clear.set_enabled(self._can_clear() and len(self.mail_list.checked_indices()) > 0)
         for b in self.action_buttons.values():
             b.set_enabled(not busy and self.mail_list.selected >= 0)
 
@@ -686,10 +692,8 @@ class App(tk.Tk):
                 b.pack(side="left", padx=4)
             else:
                 b.pack_forget()
-        if panel in (config.PANEL_CODE, config.PANEL_GREY):
-            self.btn_clear.pack(side="left", padx=(4, 8))
-        else:
-            self.btn_clear.pack_forget()
+        # 删除按钮位置固定，切到任意面板都不会“消失”；垃圾箱仅置灰禁用
+        self.clear_hint.config(text="（Delete 键）" if panel in CLEARABLE_PANELS else "（垃圾箱不支持一键清空）")
         self._render_table()
 
     def on_panels(self, data):
@@ -718,14 +722,12 @@ class App(tk.Tk):
 
     def _refresh_buttons(self):
         has_sel = self.mail_list.selected >= 0
-        self.btn_clear.set_enabled(not self._busy and self.current_panel in (config.PANEL_CODE, config.PANEL_GREY)
-                                   and len(self.mail_list.checked_indices()) > 0)
+        self.btn_clear.set_enabled(self._can_clear() and len(self.mail_list.checked_indices()) > 0)
         for b in self.action_buttons.values():
             b.set_enabled(not self._busy and has_sel)
 
     def _on_check_changed(self):
-        self.btn_clear.set_enabled(not self._busy and self.current_panel in (config.PANEL_CODE, config.PANEL_GREY)
-                                   and len(self.mail_list.checked_indices()) > 0)
+        self.btn_clear.set_enabled(self._can_clear() and len(self.mail_list.checked_indices()) > 0)
 
     def on_select_all(self):
         self.mail_list.toggle_all(self.var_select_all.get())
@@ -757,7 +759,7 @@ class App(tk.Tk):
             "确认人工分类",
             f"将发件人 {it.sender} 加入【{config.CATEGORY_NAMES[category]}】？\n\n"
             f"• 覆盖该发件人的全局分类记录（全部账号共用）\n"
-            f"• 当前这封邮件移动到对应文件夹\n"
+            f"• 该发件人在所有面板的现有邮件一并归拢到目标分类\n"
             f"• 以后该发件人的新邮件按新分类处理",
             parent=self,
         ):
@@ -765,7 +767,7 @@ class App(tk.Tk):
         self.worker.submit(("manual", it.to_dict(), category))
 
     def on_delete_selected(self):
-        if self.current_panel not in (config.PANEL_CODE, config.PANEL_GREY):
+        if not self._can_clear():
             return
         items = self._visible_items()
         chosen = [items[i] for i in self.mail_list.checked_indices()]

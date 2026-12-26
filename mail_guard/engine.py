@@ -15,7 +15,7 @@ from dataclasses import dataclass, asdict
 from typing import Callable
 
 from . import config
-from .classifier import classify_inbox
+from .classifier import classify_inbox, domain_matches, root_domain, rule_for
 from .imap_client import IMAPSession, MailInfo, NetworkError
 from .storage import Storage
 
@@ -207,7 +207,7 @@ class Engine:
 
     @staticmethod
     def _rule_for(rules: dict, sender: str) -> str | None:
-        return rules.get((sender or "").strip().lower())
+        return rule_for(rules, sender)
 
     @staticmethod
     def _display_for_raw(session: IMAPSession, raw: str | None) -> str:
@@ -552,14 +552,17 @@ class Engine:
         self.progress(1, 1, f"{label} 重连完成")
 
     # ---------- 手动操作 ----------
-    def manual_action(self, item: dict, target_category: str) -> bool:
-        """加入某分类：服务器端按发件人全量搜索并归拢同发件人邮件，成功后覆盖全局名单并即时更新面板。
+    def manual_action(self, item: dict, target_category: str, scope: str = "sender") -> bool:
+        """加入某分类：服务器端按发件人（或整个域名）全量搜索并归拢邮件，成功后覆盖全局名单并即时更新面板。
 
-        - 当前账号：在 INBOX / 验证码箱 / 灰箱 / 原生垃圾箱 中按 FROM 搜索该发件人并批量移动，
-          不受面板每文件夹 300 封显示上限影响；
-        - 其它账号：仅当面板缓存中存在该发件人的邮件时也一并归拢；
+        scope:
+          - "sender"：只处理该发件人地址（精确地址）；
+          - "domain"：处理该发件人所在域名及所有子域名（名单键为 *@example.com），
+            适合 AliExpress / Temu / Alibaba / Pinterest 这类会用几十个不同地址、不同子域名群发的商家。
+        - 当前账号（domain 范围时为全部启用账号）：在 INBOX / 验证码箱 / 灰箱 / 原生垃圾箱 中按 FROM 搜索并批量移动；
+        - 其它账号（sender 范围）：仅当面板缓存中存在同发件人邮件时一并归拢；
         - 任何网络/服务器错误都中止且不修改名单；
-        - 成功后直接从服务器读取目标文件夹中该发件人的邮件来更新面板，UID 准确，无需整库重载。
+        - 成功后直接从服务器读取目标文件夹中匹配的邮件来更新面板，UID 准确，无需整库重载。
         """
         account_id = item.get("account_id")
         account = self.storage.get_account(account_id) if account_id else None
@@ -568,20 +571,45 @@ class Engine:
             return False
         label = self.account_label(account)
         sender = (item.get("sender") or "").strip().lower()
-        if not sender:
+        if not sender or "@" not in sender:
             self.log("error", label, "该邮件没有有效发件人地址，无法加入名单")
             return False
-        old_rule = self.storage.get_rule(sender)
+        scope = "domain" if scope == "domain" else "sender"
+        # 整域按品牌根域名生效：ae-x@newarrival.aliexpress.com → *@aliexpress.com（含所有子域名）
+        domain = root_domain(sender)
+        if scope == "domain":
+            if "." not in domain or not domain.isascii():
+                self.log("error", label, f"发件人域名 {domain or '（空）'} 无法整域加入，请改用「仅此地址」")
+                return False
+            rule_key = f"*@{domain}"
+            # 服务器 FROM 搜索用根域名做子串匹配（能命中所有子域名），再用 matches() 精确过滤
+            search_term = domain
+
+            def matches(addr: str) -> bool:
+                return domain_matches(addr, domain)
+        else:
+            rule_key = sender
+            search_term = sender
+
+            def matches(addr: str) -> bool:
+                return (addr or "").strip().lower() == sender
+        old_rule = self.storage.get_rule(rule_key)
         settings = self._settings()
         short = config.CATEGORY_SHORT[target_category]
         target_panel = CATEGORY_PANEL[target_category]
+        scope_text = f"整域 @{domain}（含子域名）" if scope == "domain" else sender
 
-        # 需要处理的账号：当前账号 + 其它缓存中有同发件人邮件的账号；同时收集缓存 UID 作为搜索回退
+        # 需要处理的账号：sender 范围 = 当前账号 + 其它缓存中有匹配邮件的账号；
+        # domain 范围 = 全部启用账号（整个品牌一起归拢）。同时收集缓存 UID 作为搜索回退与过滤依据。
         acc_ids: list[str] = [account_id]
+        if scope == "domain":
+            for acc in self.enabled_accounts():
+                if acc["id"] not in acc_ids:
+                    acc_ids.append(acc["id"])
         cached_uids: dict[str, dict[str, list[str]]] = {}
         for panel_items in self._last_panels.values():
             for m in panel_items:
-                if (m.sender or "").strip().lower() != sender:
+                if not matches(m.sender):
                     continue
                 by_folder = cached_uids.setdefault(m.account_id, {})
                 lst = by_folder.setdefault(m.folder, [])
@@ -590,6 +618,20 @@ class Engine:
                     lst.append(mu)
                 if m.account_id not in acc_ids:
                     acc_ids.append(m.account_id)
+
+        def filter_hits(session: IMAPSession, acc_id: str, disp: str, uids: list[str]) -> list[str]:
+            """服务器 FROM 搜索是子串匹配（搜 aliexpress.com 也会命中 not-aliexpress.com），
+            整域归拢时按真实发件人域名再过滤一遍，避免误移其它域名的邮件。"""
+            if scope != "domain" or not uids:
+                return uids
+            try:
+                mails = session.fetch_headers_batch(uids)
+                return [m.uid for m in mails if matches(m.sender)]
+            except NetworkError:
+                raise
+            except Exception:
+                cached = set(cached_uids.get(acc_id, {}).get(disp, []))
+                return [u for u in uids if u in cached]
 
         moved_total = 0
         dest_names: list[str] = []
@@ -627,9 +669,11 @@ class Engine:
 
                     for disp, raw in sources:
                         session.select(disp)
-                        found = session.search_from(sender)
+                        found = session.search_from(search_term)
                         if found is None:  # 非 ASCII 发件人无法服务器搜索，回退到面板缓存
                             found = cached_uids.get(acc_id, {}).get(disp, [])
+                        else:
+                            found = filter_hits(session, acc_id, disp, found)
                         if not found:
                             continue
                         session.move_uids(found, dest_raw)
@@ -638,11 +682,13 @@ class Engine:
                             for u in found:
                                 self.storage.mark_uid_processed(acc_id, "INBOX", u)
 
-                    # 从服务器读取目标文件夹中该发件人的全部邮件，拿到准确的新 UID 列表
+                    # 从服务器读取目标文件夹中匹配的全部邮件，拿到准确的新 UID 列表
                     session.select(dest_display)
-                    dest_uids = session.search_from(sender)
+                    dest_uids = session.search_from(search_term)
                     if dest_uids is None:
                         dest_uids = cached_uids.get(acc_id, {}).get(dest_display, [])
+                    else:
+                        dest_uids = filter_hits(session, acc_id, dest_display, dest_uids)
                     items = self._fetch_items(session, acc, target_panel, dest_display, dest_uids)
                     refreshed.append((acc_id, dest_display, items))
                     touched.add(acc_id)
@@ -658,27 +704,35 @@ class Engine:
             self.log("error", failed_label, f"手动操作异常，未修改名单：{exc}")
             return False
 
-        # 仅在全部移动成功后覆盖全局名单（人工优先）
-        self.storage.set_rule(sender, target_category)
-        self._apply_manual_result(sender, touched, target_panel, refreshed)
+        # 仅在全部移动成功后写入全局名单（人工优先）
+        if scope == "domain":
+            # 清掉该域名下旧的精确地址规则 / 子域规则，避免“更具体的旧规则”压住新的整域规则
+            for key in list(self.storage.get_rules().keys()):
+                if key.startswith("*@"):
+                    if domain_matches("x@" + key[2:], domain):
+                        self.storage.remove_rule(key)
+                elif matches(key):
+                    self.storage.remove_rule(key)
+        self.storage.set_rule(rule_key, target_category)
+        self._apply_manual_result(matches, touched, target_panel, refreshed)
 
         dest_text = " / ".join(dest_names) if dest_names else "目标文件夹"
-        suffix = f"，共归拢 {moved_total} 封同发件人邮件" if moved_total > 1 else ""
+        suffix = f"，共归拢 {moved_total} 封匹配邮件" if moved_total > 1 else ""
         self.log(
             "info",
             label,
-            f"手动操作【加入{short}】｜{sender}｜"
+            f"手动操作【加入{short}】｜{scope_text}｜"
             f"名单 {old_rule or '无'} → {target_category}｜移至 {dest_text}{suffix}",
         )
         return True
 
-    def _apply_manual_result(self, sender: str, touched: set[str], target_panel: str,
+    def _apply_manual_result(self, matches, touched: set[str], target_panel: str,
                              refreshed: list[tuple[str, str, list[MailItem]]]) -> None:
         """把归拢结果增量写回面板缓存并立即推送 UI（不发任何网络请求）。"""
         panels = {p: list(self._last_panels.get(p, [])) for p in config.PANELS}
         for p in panels:
             panels[p] = [m for m in panels[p]
-                         if not (m.account_id in touched and (m.sender or "").strip().lower() == sender)]
+                         if not (m.account_id in touched and matches(m.sender))]
         keys = {m.key for m in panels[target_panel]}
         for _acc_id, _dest_display, items in refreshed:
             for m in items:

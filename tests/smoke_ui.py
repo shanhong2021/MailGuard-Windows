@@ -10,7 +10,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mail_guard import config
 from mail_guard.engine import MailItem
 from mail_guard.storage import Storage
-from mail_guard.ui import AccountDialog, App, PANEL_BUTTONS, Worker
+from mail_guard.ui import AccountDialog, App, PANEL_BUTTONS, ScopeDialog, Worker
 
 
 def fake_item(panel: str, account_id: str = "a1", provider: str = "QQ", uid: str = "1") -> MailItem:
@@ -150,6 +150,18 @@ def main():
         app.set_account_filter(None)
         assert app.account_filter is None and len(app._visible_items()) == 2
         assert "HotmailJP" in config.PROVIDERS, "Hotmail 日本预设缺失"
+        # 加入名单范围弹窗：整域按品牌根域名给出，可选“整个域名 / 仅此地址”
+        sd = ScopeDialog(app, "ae-item-radar45@newarrival.aliexpress.com", config.CAT_BLACK)
+        assert sd.domain == "aliexpress.com", f"整域根域名错误：{sd.domain}"
+        sd._choose("domain")
+        assert sd.result == "domain"
+        sd2 = ScopeDialog(app, "promo@gmail.com", config.CAT_WHITE)
+        assert sd2.domain == "gmail.com"
+        sd2._choose("sender")
+        assert sd2.result == "sender"
+        sd3 = ScopeDialog(app, "a@example.com", config.CAT_GREY)
+        sd3._choose(None)
+        assert sd3.result is None
         app.on_close()
 
         # 后台任务优先级：人工加入/删除必须排在自动同步前，且定时刷新不堆积

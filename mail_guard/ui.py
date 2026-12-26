@@ -13,6 +13,7 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 from . import config
+from .classifier import root_domain
 from .engine import Engine
 from .imap_client import IMAPSession
 
@@ -443,7 +444,8 @@ class Worker(threading.Thread):
                     self.engine.load_panels()
                 elif kind == "manual":
                     item, target = task[1], task[2]
-                    ok = self.engine.manual_action(item, target)
+                    scope = task[3] if len(task) > 3 else "sender"
+                    ok = self.engine.manual_action(item, target, scope)
                     self.emit("action_done", (ok, f"加入{config.CATEGORY_SHORT[target]}"))
                 elif kind == "delete":
                     n = self.engine.delete_selected(task[1])
@@ -1077,21 +1079,19 @@ class App(tk.Tk):
         if row < 0 or row >= len(items):
             return
         it = items[row]
-        # 确保二次确认弹窗出现在最前，避免被其它窗口遮挡看起来像“点了没反应”
+        # 弹窗选择生效范围（仅此地址 / 整个域名），并出现在最前，避免被遮挡看起来像“点了没反应”
         self.lift()
         self.focus_force()
-        if not messagebox.askyesno(
-            "确认人工分类",
-            f"将发件人 {it.sender} 加入【{config.CATEGORY_NAMES[category]}】？\n\n"
-            f"• 覆盖该发件人的全局分类记录（全部账号共用）\n"
-            f"• 该发件人在所有面板的现有邮件一并归拢到目标分类\n"
-            f"• 以后该发件人的新邮件按新分类处理",
-            parent=self,
-        ):
+        dlg = ScopeDialog(self, it.sender, category)
+        self.wait_window(dlg)
+        scope = dlg.result
+        if scope not in ("sender", "domain"):
             return
-        self.append_log("info", "系统", f"已提交【加入{config.CATEGORY_SHORT[category]}】｜{it.sender}，将优先执行")
+        domain = it.sender.rsplit("@", 1)[-1]
+        scope_text = f"整域 @{domain}（含子域名）" if scope == "domain" else it.sender
+        self.append_log("info", "系统", f"已提交【加入{config.CATEGORY_SHORT[category]}】｜{scope_text}，将优先执行")
         self.status_label.config(text=f"正在执行：加入{config.CATEGORY_SHORT[category]} …")
-        self.worker.submit(("manual", it.to_dict(), category))
+        self.worker.submit(("manual", it.to_dict(), category, scope))
 
     def on_delete_selected(self):
         if not self._can_clear():
@@ -1442,13 +1442,80 @@ class AccountDialog(BaseDialog):
             self.refresh()
 
 
+class ScopeDialog(BaseDialog):
+    """加入名单时选择生效范围：整个域名（推荐）或仅这一个发件地址。"""
+
+    def __init__(self, parent, sender, category):
+        cat_name = config.CATEGORY_NAMES.get(category, category)
+        super().__init__(parent, f"加入{cat_name}", 620, 400)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"620x400+{max(0, (sw - 620) // 2)}+{max(4, (sh - 460) // 2)}")
+        self.result: str | None = None
+        self.sender = (sender or "").strip()
+        # 整域按品牌根域名生效（ae-x@newarrival.aliexpress.com → aliexpress.com）
+        self.domain = root_domain(self.sender) if "@" in self.sender else ""
+        dest = {
+            config.CAT_WHITE: "留在收件箱（白箱）",
+            config.CAT_GREY: "进入灰箱",
+            config.CAT_BLACK: "自动移入原生垃圾箱",
+            config.CAT_CODE: "自动移入验证码箱",
+        }.get(category, "进入目标分类")
+        tk.Label(self, text=f"把 {self.sender} 加入【{cat_name}】", bg=BG, fg="#111827",
+                 font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", padx=20, pady=(16, 2))
+        tk.Label(self, text=f"现有同发件人邮件会一并归拢，以后新邮件{dest}。请选择生效范围：",
+                 bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=20)
+
+        box = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        box.pack(fill="both", expand=True, padx=20, pady=(10, 6))
+
+        row1 = tk.Frame(box, bg=CARD)
+        row1.pack(fill="x", padx=14, pady=(12, 0))
+        RoundedButton(row1, f"整个域名  @{self.domain}（品牌级，含所有子域名）", lambda: self._choose("domain"),
+                      width=320, height=34, fg="white", bg=PRIMARY, hover="#1D4ED8", border=PRIMARY,
+                      bold=True, font_size=9).pack(side="left")
+        tk.Label(row1, text="  推荐", bg=CARD, fg="#DC2626",
+                 font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        tk.Label(box, text="适合 Temu / AliExpress / Alibaba / Pinterest 这类会用几十个不同地址、\n"
+                           "不同子域名群发的商家：以后换任何新地址、新子域名都自动生效。",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left", anchor="w").pack(
+            fill="x", padx=14, pady=(4, 8))
+
+        if self.domain.lower() in config.FREE_MAIL_DOMAINS:
+            tk.Label(box, text=f"⚠ @{self.domain} 是公共邮箱域名：整域加入会把所有用该邮箱发信的人一起处理，请谨慎选择。",
+                     bg="#FEF2F2", fg="#B91C1C", font=("Microsoft YaHei UI", 9), justify="left", anchor="w",
+                     wraplength=540).pack(fill="x", padx=14, pady=(0, 8))
+
+        tk.Frame(box, bg="#F1F5F9", height=1).pack(fill="x", padx=14)
+
+        row2 = tk.Frame(box, bg=CARD)
+        row2.pack(fill="x", padx=14, pady=(10, 0))
+        RoundedButton(row2, "仅这一个发件地址", lambda: self._choose("sender"), width=200, height=32,
+                      fg=TEXT, bg="#F1F5F9", hover="#E2E8F0", border="#CBD5E1", bold=False,
+                      font_size=9).pack(side="left")
+        tk.Label(box, text="只处理上面这个地址；同一品牌从其它地址/子域名发来的邮件以后仍会按默认规则进灰箱。",
+                 bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left", anchor="w").pack(
+            fill="x", padx=14, pady=(4, 10))
+
+        bottom = tk.Frame(self, bg=BG)
+        bottom.pack(fill="x", padx=20, pady=(2, 12))
+        tk.Label(bottom, text="提示：名单在“名单管理”里可以随时修改或删除（整域规则显示为 *@域名）。",
+                 bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 8)).pack(side="left")
+        RoundedButton(bottom, "取消", lambda: self._choose(None), width=72, height=30,
+                      fg=TEXT, bg="#E2E8F0", hover="#CBD5E1", border="#CBD5E1").pack(side="right")
+        self.bind("<Escape>", lambda _e=None: self._choose(None))
+
+    def _choose(self, scope):
+        self.result = scope
+        self.destroy()
+
+
 class RulesDialog(BaseDialog):
     def __init__(self, parent, storage):
         super().__init__(parent, "全局发件人名单管理（全部邮箱账号共用）", 760, 540)
         self.storage = storage
         top = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
         top.pack(fill="x", padx=16, pady=(14, 8))
-        tk.Label(top, text="新增 / 修改发件人", bg=CARD, fg=TEXT, font=FONT_B).grid(row=0, column=0, padx=10, pady=8)
+        tk.Label(top, text="新增 / 修改发件人（或整域 @域名）", bg=CARD, fg=TEXT, font=FONT_B).grid(row=0, column=0, padx=10, pady=8)
         self.var_sender = tk.StringVar()
         tk.Entry(top, textvariable=self.var_sender, width=34, font=FONT).grid(row=0, column=1, pady=8)
         self.var_cat = tk.StringVar(value=config.CATEGORY_NAMES[config.CAT_WHITE])
@@ -1504,18 +1571,33 @@ class RulesDialog(BaseDialog):
             self.tree.delete(row)
         rules = self.storage.get_rules()
         kw = self.var_filter.get().strip().lower()
-        rows = [(s, c) for s, c in sorted(rules.items())
-                if not kw or kw in s or kw in config.CATEGORY_NAMES.get(c, "")]
-        self.count_label.config(text=f"共 {len(rules)} 条记录")
-        for sender, cat in rows:
-            self.tree.insert("", "end", iid=sender, values=(sender, config.CATEGORY_NAMES.get(cat, "灰箱")),
+        domain_n = sum(1 for k in rules if k.startswith("*@"))
+        rows = []
+        for sender, cat in sorted(rules.items()):
+            disp = self._display_key(sender)
+            if kw and kw not in sender and kw not in disp and kw not in config.CATEGORY_NAMES.get(cat, ""):
+                continue
+            rows.append((sender, disp, cat))
+        self.count_label.config(text=f"共 {len(rules)} 条记录（其中整域规则 {domain_n} 条）")
+        for sender, disp, cat in rows:
+            self.tree.insert("", "end", iid=sender, values=(disp, config.CATEGORY_NAMES.get(cat, "灰箱")),
                              tags=(cat,))
+
+    @staticmethod
+    def _display_key(key: str) -> str:
+        return "整域 " + key if key.startswith("*@") else key
 
     def add_rule(self):
         sender = self.var_sender.get().strip().lower()
         if not sender:
-            messagebox.showwarning("输入有误", "请输入发件人邮箱地址。", parent=self)
+            messagebox.showwarning("输入有误", "请输入发件人邮箱地址；也可以输入整个域名（如 @aliexpress.com 或 aliexpress.com）整域加入。",
+                                   parent=self)
             return
+        # 支持直接输入域名：@aliexpress.com / aliexpress.com → *@aliexpress.com（含所有子域名）
+        if sender.startswith("@"):
+            sender = "*@" + sender[1:]
+        elif "@" not in sender and "." in sender:
+            sender = "*@" + sender
         cat = next((c for c, n in config.CATEGORY_NAMES.items() if n == self.var_cat.get()), config.CAT_WHITE)
         old = self.storage.get_rule(sender)
         if old and old != cat:
@@ -1541,7 +1623,7 @@ class RulesDialog(BaseDialog):
         sel = self.tree.selection()
         if not sel:
             return
-        if messagebox.askyesno("删除记录", f"确定删除发件人 {sel[0]} 的分类记录？", parent=self):
+        if messagebox.askyesno("删除记录", f"确定删除 {self._display_key(sel[0])} 的分类记录？", parent=self):
             self.storage.remove_rule(sel[0])
             self.refresh()
 

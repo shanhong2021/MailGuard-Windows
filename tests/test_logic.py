@@ -91,6 +91,32 @@ class TestClassifier(unittest.TestCase):
         self.assertEqual(classify_inbox(mail, {"news@x.com": config.CAT_BLACK})[0], config.CAT_BLACK)
         self.assertEqual(classify_inbox(mail, {"news@x.com": config.CAT_GREY})[0], config.CAT_GREY)
 
+    def test_domain_rule_and_priority(self):
+        from mail_guard.classifier import root_domain, rule_for
+        self.assertEqual(root_domain("ae-item-radar45@newarrival.aliexpress.com"), "aliexpress.com")
+        self.assertEqual(root_domain("x@email.shop.co.jp"), "shop.co.jp")
+        self.assertEqual(root_domain("marketing@sph.com.sg"), "sph.com.sg")
+        self.assertEqual(root_domain("*@temuemail.com"), "temuemail.com")
+        self.assertEqual(root_domain("a@b.com"), "b.com")
+
+        rules = {"*@aliexpress.com": config.CAT_BLACK, "promotion@aliexpress.com": config.CAT_WHITE}
+        # 精确地址比整域更具体，优先
+        self.assertEqual(rule_for(rules, "promotion@aliexpress.com"), config.CAT_WHITE)
+        self.assertEqual(rule_for(rules, "ae-x@newarrival.aliexpress.com"), config.CAT_BLACK)
+        self.assertEqual(rule_for(rules, "ae@aliexpress.com"), config.CAT_BLACK)
+        # 不能误伤名字相似的其它域名
+        self.assertIsNone(rule_for(rules, "ae@not-aliexpress.com"))
+        self.assertIsNone(rule_for(rules, "ae@aliexpress.com.evil.com"))
+
+        rules2 = {"*@aliexpress.com": config.CAT_BLACK, "*@newarrival.aliexpress.com": config.CAT_GREY}
+        self.assertEqual(rule_for(rules2, "ae@newarrival.aliexpress.com"), config.CAT_GREY)
+        self.assertEqual(rule_for(rules2, "ae@deals.aliexpress.com"), config.CAT_BLACK)
+
+        mail = parse_message(build_raw_mail("ae-ai-market16@deals.aliexpress.com", "Sale", "hello"), "9")
+        self.assertEqual(classify_inbox(mail, {"*@aliexpress.com": config.CAT_BLACK})[0], config.CAT_BLACK)
+        temu = parse_message(build_raw_mail("email@sales.temuemail.com", "Sale", "hello"), "10")
+        self.assertEqual(classify_inbox(temu, {"*@aliexpress.com": config.CAT_BLACK})[0], config.CAT_GREY)
+
     def test_all_keywords(self):
         for kw in config.VERIFY_KEYWORDS:
             mail = parse_message(build_raw_mail("a@x.com", f"Hello {kw}", ""), "3")
@@ -181,7 +207,7 @@ class FakeSession:
     def ensure_folder(self, name):
         if name not in self.folders:
             self.folders[name] = encode_mutf7(name)
-            self.data[name] = []
+        self.data.setdefault(name, [])
         return self.folders[name]
 
     def find_junk_folder(self):
@@ -195,9 +221,10 @@ class FakeSession:
         return [uid for uid, _ in self.data.get(self.current, [])]
 
     def search_from(self, sender):
+        # 真实 IMAP 的 SEARCH FROM 是子串匹配（搜 aliexpress.com 也会命中 not-aliexpress.com）
         want = (sender or "").strip().lower()
         return [u for u, raw in self.data.get(self.current, [])
-                if parse_message(raw, u).sender == want]
+                if want in parse_message(raw, u).sender.lower()]
 
     def fetch_mail(self, uid):
         for u, raw in self.data.get(self.current, []):
@@ -292,6 +319,54 @@ class TestEngine(unittest.TestCase):
             self.assertEqual(len(sess.moves), 3)
         finally:
             __import__("mail_guard.engine", fromlist=["IMAPSession"]).IMAPSession = orig
+
+    def test_manual_domain_scope_moves_all_subdomains(self):
+        """点【加入黑】选“整个域名”：同名品牌不同地址/子域名的邮件全部移走，且不误伤相似域名。"""
+        mod = __import__("mail_guard.engine", fromlist=["IMAPSession"])
+        orig = mod.IMAPSession
+        sess = FakeSession(self.acc, {})
+        sess.data["灰箱"] = [
+            ("101", build_raw_mail("ae-item-radar45@newarrival.aliexpress.com", "New arrivals", "hello")),
+            ("102", build_raw_mail("promotion@aliexpress.com", "Sale", "hello")),
+            ("103", build_raw_mail("email@sales.temuemail.com", "Temu", "hello")),
+            ("104", build_raw_mail("ae@not-aliexpress.com", "Fake", "hello")),
+        ]
+        mod.IMAPSession = lambda a, s: sess
+        try:
+            self.engine.load_panels()
+            grey = self.engine._last_panels[config.PANEL_GREY]
+            self.assertEqual(len(grey), 4)
+            # 旧的精确白名单，应被新的整域黑名单覆盖并删除
+            self.s.set_rule("promotion@aliexpress.com", config.CAT_WHITE)
+            item = next(m.to_dict() for m in grey if m.uid == "101")
+
+            ok = self.engine.manual_action(item, config.CAT_BLACK, scope="domain")
+            self.assertTrue(ok)
+
+            rules = self.s.get_rules()
+            self.assertEqual(rules.get("*@aliexpress.com"), config.CAT_BLACK)
+            self.assertNotIn("promotion@aliexpress.com", rules, "整域加入后旧的精确规则未清理")
+            self.assertNotIn("ae-item-radar45@newarrival.aliexpress.com", rules)
+
+            # 只移走两个 AliExpress 地址；temuemail 与相似域名 not-aliexpress.com 必须留下
+            junk = [parse_message(raw, u).sender for u, raw in sess.data["[Gmail]/Spam"]]
+            self.assertEqual(sorted(junk), ["ae-item-radar45@newarrival.aliexpress.com", "promotion@aliexpress.com"])
+            left = sorted(parse_message(raw, u).sender for u, raw in sess.data["灰箱"])
+            self.assertEqual(left, ["ae@not-aliexpress.com", "email@sales.temuemail.com"])
+
+            # 面板增量更新：灰箱剩 2 封，垃圾箱有 2 封 AliExpress
+            panels = self.engine._last_panels
+            self.assertEqual(sorted(m.sender for m in panels[config.PANEL_GREY]), left)
+            self.assertEqual(sorted(m.sender for m in panels[config.PANEL_JUNK]),
+                             ["ae-item-radar45@newarrival.aliexpress.com", "promotion@aliexpress.com"])
+
+            # 以后的新邮件：任意 AliExpress 子域名新地址自动进黑名单；temu 仍按默认灰箱
+            new_ali = parse_message(build_raw_mail("ae-whatever10@selections.aliexpress.com", "New", "hi"), "5")
+            self.assertEqual(classify_inbox(new_ali, rules)[0], config.CAT_BLACK)
+            new_temu = parse_message(build_raw_mail("email@sales.temuemail.com", "New", "hi"), "6")
+            self.assertEqual(classify_inbox(new_temu, rules)[0], config.CAT_GREY)
+        finally:
+            mod.IMAPSession = orig
 
     def test_manual_network_failure_no_rule_change(self):
         mod = __import__("mail_guard.engine", fromlist=["IMAPSession"])

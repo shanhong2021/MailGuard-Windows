@@ -6,7 +6,7 @@ import os
 import sys
 
 APP_NAME = "邮件四分类管家"
-APP_VERSION = "1.1.1"
+APP_VERSION = "1.2.0"
 
 # 安卓版与 Windows 版分开发布；Windows 端展示该地址的下载二维码
 ANDROID_DOWNLOAD_URL = "https://github.com/shanhong2021/MailGuard-Android/releases/latest/download/MailGuard-Android.apk"
@@ -132,6 +132,15 @@ DEFAULT_SETTINGS = {
 }
 
 MAX_PROCESSED_UIDS_PER_FOLDER = 20000
+
+# 公共邮箱域名：整域加入名单会把该邮箱服务的所有用户一起处理，界面上要额外提醒
+FREE_MAIL_DOMAINS = frozenset({
+    "gmail.com", "googlemail.com", "qq.com", "foxmail.com", "163.com", "126.com", "yeah.net",
+    "sina.com", "sina.cn", "sohu.com", "aliyun.com", "yahoo.co.jp", "ymail.ne.jp", "yahoo.com",
+    "outlook.com", "hotmail.com", "hotmail.co.jp", "live.com", "live.jp", "msn.com",
+    "icloud.com", "me.com", "mac.com", "docomo.ne.jp", "ezweb.ne.jp", "softbank.ne.jp",
+    "au.com", "nifty.com", "biglobe.ne.jp", "ocn.ne.jp",
+})
 
 
 def data_dir() -> str:

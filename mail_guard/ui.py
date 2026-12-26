@@ -10,7 +10,7 @@ import threading
 import tkinter as tk
 import webbrowser
 from datetime import datetime
-from tkinter import colorchooser, filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, ttk
 
 from . import config
 from .engine import Engine
@@ -351,7 +351,9 @@ class App(tk.Tk):
 
         self.current_panel = config.PANEL_CODE
         self.current_items: dict = {p: [] for p in config.PANELS}
-        self.account_filter: str | None = None
+        self.account_filter: str | None = None  # None=全部；"provider:QQ"=该服务商全部；account_id=单账号
+        self.provider_combos: dict[str, dict] = {}
+        self._account_bar_signature = None
         self.online_status: dict = {}
         self.active_accounts: list = []
         self._busy = False
@@ -636,21 +638,102 @@ class App(tk.Tk):
         self.log_text.config(state="disabled")
         self._log_lines = 0
 
-    # ---------- 账号状态栏 ----------
+    # ---------- 账号状态栏（按服务商分组下拉） ----------
+    def _account_state(self, acc: dict) -> str:
+        if not acc.get("enabled", True):
+            return "disabled"
+        return self.online_status.get(acc["id"], "offline")
+
+    @staticmethod
+    def _state_color(state: str) -> str:
+        return "#10B981" if state == "online" else ("#94A3B8" if state == "disabled" else "#EF4444")
+
     def refresh_account_bar(self):
-        for w in self.chip_frame.winfo_children():
-            w.destroy()
         self.active_accounts = self.storage.get_accounts()
         shades = self.engine.account_shades()
-        self._make_filter_chip("全部账号", None)
-        if not self.active_accounts:
-            tk.Label(self.chip_frame, text="暂无账号 — 请在【账号管理】中添加 QQ / Gmail / Yahoo 日本 / Hotmail 日本邮箱（仅授权码）",
-                     bg="#FAFBFE", fg="#94A3B8", font=("Microsoft YaHei UI", 9)).pack(side="left", padx=6)
+        groups: dict[str, list[dict]] = {}
+        for acc in self.active_accounts:
+            groups.setdefault(acc.get("provider", "QQ"), []).append(acc)
+        signature = tuple(
+            (p, tuple((a["id"], a.get("alias", ""), a.get("username", ""), a.get("enabled", True))
+                      for a in accs))
+            for p, accs in groups.items()
+        )
+        if signature != self._account_bar_signature:
+            self._rebuild_account_bar(groups, shades)
+            self._account_bar_signature = signature
         else:
-            for acc in self.active_accounts:
-                self._make_account_chip(acc, shades.get(acc["id"], 0))
+            self._refresh_account_bar_states(groups, shades)
         self.chip_frame.update_idletasks()
         self.chip_canvas.configure(scrollregion=self.chip_frame.bbox("all"))
+
+    def _rebuild_account_bar(self, groups: dict[str, list[dict]], shades: dict):
+        for w in self.chip_frame.winfo_children():
+            w.destroy()
+        self.provider_combos.clear()
+        self._make_filter_chip("全部账号", None)
+        if not groups:
+            tk.Label(self.chip_frame, text="暂无账号 — 请在【账号管理】中添加 QQ / Gmail / Yahoo 日本 / Hotmail 日本邮箱（仅授权码）",
+                     bg="#FAFBFE", fg="#94A3B8", font=("Microsoft YaHei UI", 9)).pack(side="left", padx=6)
+            return
+        style = ttk.Style(self)
+        style.configure("AccountCombo.TCombobox", font=("Microsoft YaHei UI", 9), padding=(3, 1))
+        for provider, accs in groups.items():
+            meta = config.PROVIDERS.get(provider, {})
+            tag = meta.get("tag", provider)
+            fg = meta.get("color", "#475569")
+            bg = meta.get("bg_shades", ("#EEF2F8",))[shades.get(accs[0]["id"], 0) % 3]
+            box = tk.Frame(self.chip_frame, bg=bg, highlightthickness=1,
+                           highlightbackground=fg, padx=5, pady=2)
+            tk.Label(box, text=tag, bg=fg, fg="white", font=("Microsoft YaHei UI", 8, "bold"),
+                     padx=4).pack(side="left", padx=(0, 5))
+            var = tk.StringVar()
+            combo = ttk.Combobox(box, textvariable=var, state="readonly", width=15,
+                                 style="AccountCombo.TCombobox")
+            combo.pack(side="left", padx=(0, 4))
+            dot = tk.Label(box, text="●", bg=bg, fg="#94A3B8", font=("Microsoft YaHei UI", 9))
+            dot.pack(side="left", padx=(0, 4))
+            btn = RoundedButton(box, "重连", lambda p=provider: self.reconnect_provider(p),
+                                width=40, height=22, fg="#475569", bg="#FFFFFF", hover="#F1F5F9",
+                                border="#CBD5E1", radius=6, font_size=8)
+            btn.pack(side="left")
+            self.provider_combos[provider] = {
+                "frame": box, "var": var, "combo": combo, "dot": dot,
+                "btn": btn, "choices": [], "bg": bg, "fg": fg, "tag": tag,
+            }
+            combo.bind("<<ComboboxSelected>>", lambda _=None, p=provider: self._on_provider_selected(p))
+            # readonly 下拉框默认会响应滚轮改值，这里改为滚动账号栏，避免误切换筛选
+            combo.bind("<MouseWheel>",
+                       lambda e: (self.chip_canvas.xview_scroll(-1 * (e.delta // 120), "units"), "break")[1])
+            box.pack(side="left", padx=4, pady=4)
+        self._refresh_account_bar_states(groups, shades)
+
+    def _refresh_account_bar_states(self, groups: dict[str, list[dict]], shades: dict):
+        for provider, info in self.provider_combos.items():
+            accs = groups.get(provider, [])
+            choices: list[tuple[str, str]] = [(f"全部 {info['tag']}（{len(accs)}）", "provider:" + provider)]
+            for acc in accs:
+                mark = "●" if self._account_state(acc) == "online" else "○"
+                suffix = "" if acc.get("enabled", True) else "（停用）"
+                choices.append((f"{mark} {self.engine.account_label(acc)}{suffix}", acc["id"]))
+            info["choices"] = choices
+            info["combo"]["values"] = [text for text, _ in choices]
+            keys = [key for _, key in choices]
+            desired = self.account_filter if self.account_filter in keys else "provider:" + provider
+            idx = keys.index(desired)
+            info["var"].set(choices[idx][0])
+            if desired.startswith("provider:"):
+                states = [self._account_state(a) for a in accs if a.get("enabled", True)]
+                color = "#10B981" if states and all(s == "online" for s in states) else (
+                    "#EF4444" if "offline" in states else "#94A3B8")
+            else:
+                acc = next((a for a in accs if a["id"] == desired), None)
+                color = self._state_color(self._account_state(acc)) if acc else "#94A3B8"
+            info["dot"].config(fg=color)
+            active = self.account_filter is not None and (
+                self.account_filter == "provider:" + provider or self.account_filter in keys[1:])
+            info["frame"].config(highlightthickness=2 if active else 1,
+                                 highlightbackground=PRIMARY if active else info["fg"])
 
     def _make_filter_chip(self, text, account_id):
         active = self.account_filter == account_id
@@ -663,49 +746,29 @@ class App(tk.Tk):
         for w in (chip, lbl):
             w.bind("<Button-1>", lambda _=None, aid=account_id: self.set_account_filter(aid))
 
-    def _make_account_chip(self, acc, shade):
-        fg, bg = chip_style(acc.get("provider", "QQ"), shade)
-        state = self.online_status.get(acc["id"], "offline")
-        if not acc.get("enabled", True):
-            state = "disabled"
-        active = self.account_filter == acc["id"]
-        dot = "#10B981" if state == "online" else ("#94A3B8" if state == "disabled" else "#EF4444")
-        state_text = "在线" if state == "online" else ("已停用" if state == "disabled" else "断开")
-        chip = tk.Frame(self.chip_frame, bg=bg,
-                        highlightthickness=2 if active else 1,
-                        highlightbackground=PRIMARY if active else fg, padx=8, pady=2)
-        children = []
-        for text, color, font in (
-            ("●", dot, ("Microsoft YaHei UI", 8)),
-            ("✓ " if active else "", fg, ("Microsoft YaHei UI", 9, "bold")),
-        ):
-            lbl = tk.Label(chip, text=text, bg=bg, fg=color, font=font)
-            lbl.pack(side="left", padx=(0, 2 if not text else 5))
-            children.append(lbl)
-        tag = config.PROVIDERS.get(acc.get("provider", "QQ"), {}).get("tag", acc["provider"])
-        lbl = tk.Label(chip, text=tag, bg=fg, fg="white", font=("Microsoft YaHei UI", 8, "bold"), padx=4)
-        lbl.pack(side="left", padx=(0, 6))
-        children.append(lbl)
-        lbl = tk.Label(chip, text=self.engine.account_label(acc), bg=bg, fg=fg,
-                       font=("Microsoft YaHei UI", 9, "bold"))
-        lbl.pack(side="left", padx=(0, 6))
-        children.append(lbl)
-        lbl = tk.Label(chip, text=state_text + (" · 筛选中" if active else ""), bg=bg, fg=dot,
-                       font=("Microsoft YaHei UI", 9))
-        lbl.pack(side="left", padx=(0, 6))
-        children.append(lbl)
-        if acc.get("enabled", True):
-            btn = RoundedButton(chip, "重连", lambda aid=acc["id"]: self.worker.submit(("scan_account", aid)),
-                                width=46, height=22, fg="#475569", bg="#FFFFFF", hover="#F1F5F9",
-                                border="#CBD5E1", radius=6, font_size=8)
-            btn.pack(side="left")
-            # 点重连时也同步切换到该账号
-            btn.bind("<Button-1>", lambda _=None, aid=acc["id"], b=btn: (b._click(), self.set_account_filter(aid)))
-        chip.pack(side="left", padx=4, pady=4)
-        # Tkinter 事件不会从子 Label 冒泡到父 Frame，必须逐个绑定，否则点文字无法切换账号
-        for w in [chip] + children:
-            w.configure(cursor="hand2")
-            w.bind("<Button-1>", lambda _=None, aid=acc["id"]: self.set_account_filter(aid))
+    def _selected_filter_key(self, provider: str) -> str:
+        info = self.provider_combos.get(provider)
+        if not info:
+            return "provider:" + provider
+        text = info["var"].get()
+        return next((key for label, key in info["choices"] if label == text), "provider:" + provider)
+
+    def _on_provider_selected(self, provider: str):
+        self.account_filter = self._selected_filter_key(provider)
+        self.refresh_account_bar()
+        self._render_table()
+
+    def reconnect_provider(self, provider: str):
+        key = self._selected_filter_key(provider)
+        self.account_filter = key
+        if key.startswith("provider:"):
+            for acc in self.active_accounts:
+                if acc.get("provider") == provider and acc.get("enabled", True):
+                    self.worker.submit(("scan_account", acc["id"]))
+        else:
+            self.worker.submit(("scan_account", key))
+        self.refresh_account_bar()
+        self._render_table()
 
     def set_account_filter(self, account_id):
         self.account_filter = None if account_id == self.account_filter else account_id
@@ -748,6 +811,9 @@ class App(tk.Tk):
     def _visible_items(self):
         items = self.current_items.get(self.current_panel, [])
         if self.account_filter:
+            if self.account_filter.startswith("provider:"):
+                provider = self.account_filter.split(":", 1)[1]
+                return [it for it in items if it.provider == provider]
             return [it for it in items if it.account_id == self.account_filter]
         return items
 
@@ -1301,7 +1367,6 @@ class AndroidDownloadDialog(BaseDialog):
                 self.after(0, lambda: messagebox.showinfo("检查更新", "暂时无法连接更新服务器，二维码仍指向当前版本。", parent=self))
             return
         tag, url = info
-        old = self.storage.get_settings().get("android_version", "")
         self.storage.set_setting("android_version", tag)
         self.storage.set_setting("android_download_url", url)
         def _apply():

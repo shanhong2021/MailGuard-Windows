@@ -4,7 +4,6 @@ import os
 import shutil
 import sys
 import tempfile
-import tkinter as tk
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
@@ -76,27 +75,40 @@ def main():
         assert len(storage.get_accounts()) == 0, "账号未被删除"
         dlg.destroy()
 
-        # 顶部账号标签：点击标签内文字/标签也应立即切换该账号筛选
-        storage.add_account({"provider": "QQ", "alias": "QQ-甲", "username": "q1@qq.com",
+        # 顶部账号栏：同一种邮箱合并为一个下拉框，不逐个堆叠
+        qq1 = storage.add_account({"provider": "QQ", "alias": "QQ-甲", "username": "q1@qq.com",
+                                   "auth_code": "1234567890abcdef", "enabled": True})
+        storage.add_account({"provider": "QQ", "alias": "QQ-乙", "username": "q2@qq.com",
                              "auth_code": "1234567890abcdef", "enabled": True})
         gmail_acc = storage.add_account({"provider": "Gmail", "alias": "Gmail-乙",
                                          "username": "g@gmail.com", "auth_code": "1234567890abcdef",
                                          "enabled": True})
         app.refresh_account_bar()
+        assert set(app.provider_combos) == {"QQ", "Gmail"}, f"下拉框分组错误: {set(app.provider_combos)}"
+        qq_values = app.provider_combos["QQ"]["combo"]["values"]
+        assert len(qq_values) == 3 and "QQ-甲" in qq_values[1] and "QQ-乙" in qq_values[2], qq_values
         app.current_items[config.PANEL_WHITE] = [
-            fake_item(config.PANEL_WHITE, "q1", "QQ"),
+            fake_item(config.PANEL_WHITE, qq1["id"], "QQ"),
             fake_item(config.PANEL_WHITE, gmail_acc["id"], "Gmail"),
         ]
         app.switch_panel(config.PANEL_WHITE)
-        target_lbl = None
-        for chip in app.chip_frame.winfo_children():
-            for sub in chip.winfo_children():
-                if isinstance(sub, tk.Label) and "Gmail-乙" in sub.cget("text"):
-                    target_lbl = sub
-        assert target_lbl is not None, "Gmail 账号标签缺失"
-        target_lbl.event_generate("<Button-1>")
-        assert app.account_filter == gmail_acc["id"], "点击账号标签文字未切换筛选"
+        # 选择 Gmail 下拉框中的具体账号
+        gmail_combo = app.provider_combos["Gmail"]
+        target = next(t for t, k in gmail_combo["choices"] if k == gmail_acc["id"])
+        gmail_combo["var"].set(target)
+        app._on_provider_selected("Gmail")
+        assert app.account_filter == gmail_acc["id"], "下拉框选择账号未切换筛选"
         assert [i.account_id for i in app._visible_items()] == [gmail_acc["id"]]
+        # 选择「全部 QQ」按服务商筛选
+        qq_combo = app.provider_combos["QQ"]
+        all_qq = next(t for t, k in qq_combo["choices"] if k == "provider:QQ")
+        qq_combo["var"].set(all_qq)
+        app._on_provider_selected("QQ")
+        assert app.account_filter == "provider:QQ", "下拉框按服务商筛选失败"
+        assert [i.provider for i in app._visible_items()] == ["QQ"]
+        # 点「全部账号」恢复
+        app.set_account_filter(None)
+        assert app.account_filter is None and len(app._visible_items()) == 2
         assert "HotmailJP" in config.PROVIDERS, "Hotmail 日本预设缺失"
         app.on_close()
         print("UI_SMOKE_OK")

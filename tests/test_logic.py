@@ -383,6 +383,8 @@ class TestEngine(unittest.TestCase):
         try:
             panels = self.engine.load_panels()
             self.assertEqual([m.sender for m in panels[config.PANEL_GREY]], ["other@x.com"])
+            # 旧邮件不只隐藏，还会按名单真正移到原生垃圾箱并出现在垃圾箱面板
+            self.assertEqual([m.sender for m in panels[config.PANEL_JUNK]], ["temu@x.com"])
         finally:
             mod.IMAPSession = orig
 

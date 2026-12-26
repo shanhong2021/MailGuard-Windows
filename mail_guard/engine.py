@@ -391,25 +391,45 @@ class Engine:
                     if not junk_raw:
                         self.log("warn", label, "未找到原生垃圾箱，垃圾箱面板将跳过此账号")
 
-                    def fetch_folder(display_name: str, panel: str, white_only: bool = False,
-                                     grey_only: bool = False):
+                    def fetch_folder(display_name: str, panel: str, white_only: bool = False):
                         if session.select(display_name) < 1:
                             return
                         uids = session.search_uids("ALL")[-cap:]
                         # 批量只取邮件头，避免逐封下载整封邮件（含附件）导致界面长时间空白
                         for mail in session.fetch_headers_batch(uids):
-                            rule = self._rule_for(rules, mail.sender)
-                            if white_only and rule != config.CAT_WHITE:
-                                continue
-                            # 灰箱只展示仍属于灰名单/无名单的发件人，避免已加黑/加白的发件人“阴魂不散”
-                            if grey_only and rule in (config.CAT_BLACK, config.CAT_WHITE, config.CAT_CODE):
+                            if white_only and self._rule_for(rules, mail.sender) != config.CAT_WHITE:
                                 continue
                             result[panel].append(self._make_item(account, shades[account["id"]], panel,
                                                                  display_name, mail))
 
+                    # 先处理灰箱：已加入名单（黑/白/码）却还留在灰箱的旧邮件，按规则移回目标文件夹，
+                    # 随后加载其它文件夹时会立刻在正确面板里出现，不再“加入黑了还在灰箱出现”
+                    if session.select(config.FOLDER_GREY) >= 1:
+                        grey_uids = session.search_uids("ALL")[-cap:]
+                        misplaced: dict[str, list[str]] = {}
+                        for mail in session.fetch_headers_batch(grey_uids):
+                            rule = self._rule_for(rules, mail.sender)
+                            if rule in (config.CAT_BLACK, config.CAT_WHITE, config.CAT_CODE):
+                                misplaced.setdefault(rule, []).append(mail.uid)
+                            else:
+                                result[config.PANEL_GREY].append(
+                                    self._make_item(account, shades[account["id"]], config.PANEL_GREY,
+                                                    config.FOLDER_GREY, mail))
+                        moved_notes: list[str] = []
+                        for rule, uids in misplaced.items():
+                            try:
+                                dest_raw, _dest_disp = self._target_folder(session, rule)
+                                if not dest_raw:
+                                    continue
+                                session.move_uids(uids, dest_raw)
+                                moved_notes.append(f"{config.CATEGORY_NAMES.get(rule, rule)} {len(uids)} 封")
+                            except NetworkError as exc:
+                                self.log("warn", label, f"灰箱旧邮件按名单归位失败（保留原位）：{exc}")
+                        if moved_notes:
+                            self.log("info", label, "灰箱中已加入名单的旧邮件已自动归位：" + "、".join(moved_notes))
+
                     fetch_folder(config.FOLDER_CODE, config.PANEL_CODE)
                     fetch_folder("INBOX", config.PANEL_WHITE, white_only=True)
-                    fetch_folder(config.FOLDER_GREY, config.PANEL_GREY, grey_only=True)
                     if junk_raw:
                         junk_name = self._display_for_raw(session, junk_raw)
                         if junk_name:

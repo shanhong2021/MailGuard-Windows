@@ -9,7 +9,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from mail_guard import config
 from mail_guard.storage import Storage
-from mail_guard.ui import App, PANEL_BUTTONS
+from mail_guard.ui import AccountDialog, App, PANEL_BUTTONS
 
 
 def main():
@@ -27,6 +27,32 @@ def main():
             assert bool(app.btn_clear.winfo_manager()) == (panel in (config.PANEL_CODE, config.PANEL_GREY))
         app.append_log("error", "[QQ-账号1]", "网络异常测试")
         assert "网络异常测试" in app.log_text.get("1.0", "end")
+
+        # 账号管理弹窗：删除按钮必须在可视区域内且能真正删除账号
+        storage.add_account({"provider": "QQ", "alias": "QQ-账号1", "username": "a@qq.com",
+                             "auth_code": "1234567890abcdef", "enabled": True})
+        dlg = AccountDialog(app, storage)
+        dlg.update()
+        ops = dlg.winfo_children()[2]
+        labels = []
+        for b in ops.winfo_children():
+            for item in b.find_withtag("all"):
+                try:
+                    labels.append(b.itemcget(item, "text"))
+                except Exception:
+                    pass
+        assert "删除账号" in labels, f"删除账号按钮缺失: {labels}"
+        assert ops.winfo_y() + ops.winfo_height() <= dlg.winfo_height(), "操作按钮被裁切"
+        dlg.tree.selection_set(dlg.tree.get_children()[0])
+        import tkinter.messagebox as mb
+        orig = mb.askyesno
+        mb.askyesno = lambda *a, **k: True
+        try:
+            dlg.delete_account()
+        finally:
+            mb.askyesno = orig
+        assert len(storage.get_accounts()) == 0, "账号未被删除"
+        dlg.destroy()
         app.on_close()
         print("UI_SMOKE_OK")
     finally:

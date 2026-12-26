@@ -307,6 +307,23 @@ class IMAPSession:
                 conn = imaplib.IMAP4(host, port, timeout=self.timeout)
             try:
                 conn.login(username, auth_code)
+            except imaplib.IMAP4.error as first_err:
+                # Yahoo! JAPAN 部分账号要求仅用 ID（@ 前半段）登录，失败时自动回退一次
+                if self.account.get("provider") == "YahooJP" and "@" in username:
+                    try:
+                        conn.login(username.split("@", 1)[0], auth_code)
+                    except Exception:
+                        try:
+                            conn.logout()
+                        except Exception:
+                            pass
+                        raise first_err
+                else:
+                    try:
+                        conn.logout()
+                    except Exception:
+                        pass
+                    raise
             except Exception:
                 try:
                     conn.logout()

@@ -861,9 +861,9 @@ class BaseDialog(tk.Toplevel):
 
 class AccountDialog(BaseDialog):
     def __init__(self, parent, storage):
-        super().__init__(parent, "账号管理（同类型支持多账号并行）", 880, 660)
+        super().__init__(parent, "账号管理（同类型支持多账号并行）", 880, 680)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"880x660+{max(0, (sw - 880) // 2)}+{max(0, (sh - 700) // 2)}")
+        self.geometry(f"880x680+{max(0, (sw - 880) // 2)}+{max(4, (sh - 720) // 2)}")
         self.storage = storage
         self.editing_id = None
         note = tk.Label(self,
@@ -893,11 +893,11 @@ class AccountDialog(BaseDialog):
         for idx, (title, key, placeholder, sub_hint) in enumerate(fields):
             r = idx * 2
             tk.Label(form, text=title, bg=CARD, fg=TEXT, font=FONT_B).grid(
-                row=r, column=0, sticky="nw", padx=12, pady=(10, 0))
+                row=r, column=0, sticky="nw", padx=12, pady=(7, 0))
             if key == "provider":
                 cb = ttk.Combobox(form, textvariable=self.var_provider, values=list(config.PROVIDERS.keys()),
                                   state="readonly", width=54, font=FONT)
-                cb.grid(row=r, column=1, sticky="w", pady=(9, 0))
+                cb.grid(row=r, column=1, sticky="w", pady=(6, 0))
                 cb.bind("<<ComboboxSelected>>", self.on_provider_changed)
             elif key == "alias":
                 self._make_hinted_entry(form, r, self.var_alias, placeholder, width=56)
@@ -906,25 +906,32 @@ class AccountDialog(BaseDialog):
             else:
                 self._make_hinted_entry(form, r, self.var_auth, placeholder, show="*", width=56)
             tk.Label(form, text=sub_hint, bg=CARD, fg=MUTED,
-                     font=("Microsoft YaHei UI", 9)).grid(row=r + 1, column=1, sticky="w", padx=2, pady=(3, 2))
+                     font=("Microsoft YaHei UI", 9)).grid(row=r + 1, column=1, sticky="w", padx=2, pady=(2, 1))
 
         self.hint = tk.Label(form, text="", bg="#F5F8FF", fg="#1E40AF", font=("Microsoft YaHei UI", 9),
                              wraplength=800, justify="left", anchor="w")
-        self.hint.grid(row=8, column=0, columnspan=2, sticky="ew", padx=12, pady=(6, 10), ipadx=10, ipady=7)
+        self.hint.grid(row=8, column=0, columnspan=2, sticky="ew", padx=12, pady=(5, 7), ipadx=10, ipady=6)
         self.on_provider_changed()
         tk.Checkbutton(form, text="启用此账号", variable=self.var_enabled, bg=CARD, fg=TEXT, font=FONT).grid(
-            row=9, column=1, sticky="w", pady=(0, 10))
+            row=9, column=1, sticky="w", pady=(0, 7))
 
         ops = tk.Frame(self, bg=BG)
-        ops.pack(fill="x", padx=16, pady=10)
-        RoundedButton(ops, "添加账号", self.add_account, width=100, fg="white", bg=PRIMARY,
-                      hover="#1D4ED8", border=PRIMARY, bold=True).pack(side="left", padx=4)
-        RoundedButton(ops, "保存修改", self.save_account, width=100).pack(side="left", padx=4)
+        ops.pack(fill="x", padx=16, pady=8)
+        RoundedButton(ops, "添加账号", self.add_account, width=96, fg="white", bg=PRIMARY,
+                      hover="#1D4ED8", border=PRIMARY, bold=True).pack(side="left", padx=3)
+        RoundedButton(ops, "保存修改", self.save_account, width=96).pack(side="left", padx=3)
+        RoundedButton(ops, "启用 / 停用", self.toggle_account, width=104).pack(side="left", padx=3)
+        RoundedButton(ops, "删除账号", self.delete_account, width=96, fg="white", bg="#DC2626",
+                      hover="#B91C1C", border="#DC2626", bold=True).pack(side="left", padx=3)
+        RoundedButton(ops, "完成", self.destroy, width=84, fg="white", bg=PRIMARY,
+                      hover="#1D4ED8", border=PRIMARY, bold=True).pack(side="right", padx=3)
 
+        tk.Label(self, text="已添加账号（选中一行后，可点上方【保存修改】【启用 / 停用】或【删除账号】；右键也可删除）",
+                 bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9), anchor="w").pack(fill="x", padx=20, pady=(2, 4))
         table_frame = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        table_frame.pack(fill="both", expand=True, padx=16)
+        table_frame.pack(fill="both", expand=True, padx=16, pady=(0, 12))
         cols = ("provider", "alias", "username", "auth", "state")
-        self.tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=6)
+        self.tree = ttk.Treeview(table_frame, columns=cols, show="headings", height=5)
         for c, title, w in zip(cols, ("类型", "账号标识", "邮箱地址", "授权码", "状态"), (110, 140, 260, 120, 70)):
             self.tree.heading(c, text=title)
             self.tree.column(c, width=w, anchor="w")
@@ -933,14 +940,7 @@ class AccountDialog(BaseDialog):
         self.tree.pack(side="left", fill="both", expand=True, padx=4, pady=4)
         sb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self.load_selected)
-
-        bottom = tk.Frame(self, bg=BG)
-        bottom.pack(fill="x", padx=16, pady=12)
-        RoundedButton(bottom, "启用 / 停用", self.toggle_account, width=110).pack(side="left", padx=4)
-        RoundedButton(bottom, "删除账号", self.delete_account, width=100, fg="white", bg="#DC2626",
-                      hover="#B91C1C", border="#DC2626", bold=True).pack(side="left", padx=4)
-        RoundedButton(bottom, "完成", self.destroy, width=90, fg="white", bg=PRIMARY,
-                      hover="#1D4ED8", border=PRIMARY, bold=True).pack(side="right", padx=4)
+        self.tree.bind("<Button-3>", self._on_tree_right_click)
         self.refresh()
 
     def _make_hinted_entry(self, parent, row, var, placeholder, show=None, width=56):
@@ -1060,15 +1060,30 @@ class AccountDialog(BaseDialog):
         self.storage.update_account(sel[0], {"enabled": not acc.get("enabled", True)})
         self.refresh()
 
+    def _on_tree_right_click(self, event):
+        row = self.tree.identify_row(event.y)
+        if row:
+            self.tree.selection_set(row)
+            self.delete_account()
+
     def delete_account(self):
         sel = self.tree.selection()
         if not sel:
+            messagebox.showinfo("提示", "请先在下方列表选中要删除的账号。", parent=self)
             return
         acc = self.storage.get_account(sel[0])
-        if messagebox.askyesno("删除账号", f"确定删除账号 {acc.get('alias')}（{acc.get('username')}）？\n本地名单与 UID 记录会保留。",
+        if not acc:
+            return
+        if messagebox.askyesno("删除账号",
+                               f"确定删除账号 {acc.get('alias')}（{acc.get('username')}）？\n\n"
+                               "仅移除本地账号配置与该账号的已处理 UID 记录；\n"
+                               "全局发件人名单保留，邮箱服务器上的邮件不受影响。",
                                parent=self):
             self.storage.delete_account(sel[0])
             self.editing_id = None
+            self.var_alias.set("")
+            self.var_username.set("")
+            self.var_auth.set("")
             self.refresh()
 
 

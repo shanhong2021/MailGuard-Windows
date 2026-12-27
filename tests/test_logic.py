@@ -1443,6 +1443,40 @@ class TestReply(unittest.TestCase):
             shutil.rmtree(tmp, ignore_errors=True)
 
 
+class TestAndroidQrSync(unittest.TestCase):
+    def test_fetch_android_release_prefers_fixed_asset_name(self):
+        import json as _json
+        import io as _io
+        from mail_guard import ui as ui_mod
+
+        payload = {
+            "tag_name": "android-v1.2.0",
+            "html_url": "https://github.com/shanhong2021/MailGuard-Android/releases/tag/android-v1.2.0",
+            "assets": [
+                {"name": "notes.txt", "browser_download_url": "https://example/notes.txt"},
+                {"name": "other.apk", "browser_download_url": "https://example/other.apk"},
+                {"name": "MailGuard-Android.apk",
+                 "browser_download_url": "https://github.com/shanhong2021/MailGuard-Android/releases/download/android-v1.2.0/MailGuard-Android.apk"},
+            ],
+        }
+
+        class FakeResp(_io.BytesIO):
+            def __enter__(self):
+                return self
+            def __exit__(self, *a):
+                return False
+
+        orig_urlopen = __import__("urllib.request", fromlist=["urlopen"]).urlopen
+        import urllib.request
+        try:
+            urllib.request.urlopen = lambda *a, **k: FakeResp(_json.dumps(payload).encode("utf-8"))
+            tag, url = ui_mod.fetch_android_release()
+            self.assertEqual(tag, "android-v1.2.0")
+            self.assertTrue(url.endswith("/MailGuard-Android.apk"))
+        finally:
+            urllib.request.urlopen = orig_urlopen
+
+
 class TestReplyAttachments(unittest.TestCase):
     def test_validate_and_build_mime_attachments(self):
         import tempfile

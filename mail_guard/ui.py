@@ -597,6 +597,8 @@ class App(tk.Tk):
             self.worker.submit(("startup",))
         self.worker.start()
         self._schedule_scan()
+        import time as _time
+        self._last_android_qr_sync = _time.time()
         self._sync_android_release()
         self.bind("<Delete>", self._on_delete_key)
         self.bind("<Control-a>", self._on_select_all_key)
@@ -1564,6 +1566,12 @@ class App(tk.Tk):
         if not self._busy and [a for a in self.storage.get_accounts() if a.get("enabled", True)]:
             # 定时同步只增量处理收件箱新邮件，不整库重载；需要全量刷新时点「刷新同步」
             self.worker.submit(("auto_refresh",))
+        # 每 30 分钟同步一次安卓最新正式版 Release，确保电脑里的下载二维码随安卓发版自动更新
+        import time as _time
+        now = _time.time()
+        if now - getattr(self, "_last_android_qr_sync", 0) >= 1800:
+            self._last_android_qr_sync = now
+            self._sync_android_release()
         self.after(self._scan_interval, self._on_scan_timer)
 
     def on_close(self):
@@ -2429,12 +2437,12 @@ class AndroidDownloadDialog(BaseDialog):
         self.qr_label = tk.Label(self, bg="white", width=280, height=280,
                                  highlightthickness=1, highlightbackground=BORDER)
         self.qr_label.pack(pady=10)
-        tk.Label(self, text="下载地址（安卓发新版后自动同步，也可手动修改）", bg=BG, fg=MUTED,
-                 font=("Microsoft YaHei UI", 9)).pack()
-        self.var_url = tk.StringVar(value=url)
-        tk.Entry(self, textvariable=self.var_url, font=FONT, width=48).pack(padx=20, pady=6)
-        btn_row = tk.Frame(self, bg=BG)
-        btn_row.pack(pady=8)
+
+        # 底部按钮与地址栏先 pack(side="bottom")，避免小屏下被二维码挤出窗口底部
+        bottom_box = tk.Frame(self, bg=BG)
+        bottom_box.pack(side="bottom", fill="x")
+        btn_row = tk.Frame(bottom_box, bg=BG)
+        btn_row.pack(side="bottom", pady=(4, 10))
         RoundedButton(btn_row, "检查安卓更新", self.check_update, width=116,
                       fg="#4F46E5", bg="#EEF2FF", hover="#E0E7FF", border="#4F46E5", bold=True).pack(side="left", padx=4)
         RoundedButton(btn_row, "刷新二维码", self.refresh_qr, width=96).pack(side="left", padx=4)
@@ -2442,6 +2450,10 @@ class AndroidDownloadDialog(BaseDialog):
                       fg="#7B3FE4", bg="#F2EAFF", hover="#E6D8FF", border="#7B3FE4", bold=True).pack(side="left", padx=4)
         RoundedButton(btn_row, "关闭", self.destroy, width=64, fg="white", bg=PRIMARY,
                       hover="#1D4ED8", border=PRIMARY, bold=True).pack(side="left", padx=4)
+        self.var_url = tk.StringVar(value=url)
+        tk.Entry(bottom_box, textvariable=self.var_url, font=FONT, width=48).pack(side="bottom", padx=20, pady=6)
+        tk.Label(bottom_box, text="下载地址（安卓发新版后自动同步，也可手动修改）", bg=BG, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack(side="bottom")
         self.refresh_qr(save=False)
         threading.Thread(target=self._fetch_latest, daemon=True).start()
 

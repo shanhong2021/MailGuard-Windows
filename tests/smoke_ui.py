@@ -402,6 +402,25 @@ def main():
         finally:
             app.engine.fetch_reply_context = orig_fetch_ctx
             app.engine.send_reply = orig_send_reply
+        # 安卓下载二维码弹窗：底部按钮栏不被二维码挤出窗口，发新版自动同步链接后二维码即时刷新
+        app.deiconify()
+        app.update()
+        from mail_guard.ui import AndroidDownloadDialog
+        qdlg = AndroidDownloadDialog(app, app.storage)
+        qdlg.geometry("+10+10")
+        app.update()
+        found_close = []
+        def _walk(w):
+            for c in w.winfo_children():
+                if getattr(c, "_text", "") == "关闭":
+                    found_close.append(c)
+                _walk(c)
+        _walk(qdlg)
+        assert found_close, "二维码弹窗缺少关闭按钮"
+        assert found_close[0].winfo_rooty() + found_close[0].winfo_height() <= qdlg.winfo_rooty() + qdlg.winfo_height() - 2
+        qdlg.destroy()
+        app.withdraw()
+        app.update()
         app.on_close()
 
         # 后台任务优先级：人工加入/删除必须排在自动同步前，且定时刷新不堆积

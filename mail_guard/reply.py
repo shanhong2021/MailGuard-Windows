@@ -5,9 +5,14 @@ from __future__ import annotations
 import email
 import email.policy
 import email.utils
+import mimetypes
+import os
 import smtplib
 import ssl
 from email.message import EmailMessage
+
+# 邮箱 SMTP 单封邮件上限通常约 25MB（base64 编码后体积约放大 33%），原始附件总量限制在 18MB 以内最稳妥
+MAX_ATTACHMENT_BYTES = 18 * 1024 * 1024
 
 from .imap_client import _decode_header_value, parse_message
 
@@ -125,11 +130,36 @@ def from_address_for(account: dict, login_user: str = "", delivered_to: str = ""
     return f"{local}@yahoo.co.jp"
 
 
+def validate_attachments(paths: list[str] | None) -> list[str]:
+    """去重并校验附件存在且总大小不超限，返回规范化路径列表。"""
+    out: list[str] = []
+    total = 0
+    for raw in paths or []:
+        p = os.path.abspath(os.fspath(raw))
+        if p in out:
+            continue
+        if not os.path.exists(p):
+            raise ReplySendError(f"附件不存在或已被移动：\n{os.path.basename(p)}")
+        if not os.path.isfile(p):
+            raise ReplySendError(f"只能附加文件，不能附加文件夹：\n{os.path.basename(p)}")
+        size = os.path.getsize(p)
+        total += size
+        out.append(p)
+    if total > MAX_ATTACHMENT_BYTES:
+        mb = total / (1024 * 1024)
+        raise ReplySendError(
+            f"附件总大小 {mb:.1f}MB 超过 {MAX_ATTACHMENT_BYTES // (1024 * 1024)}MB 上限"
+            "（邮箱服务器对编码后的单封邮件通常限制 25MB）。\n请分批发送，或先压缩/上传到网盘后发送链接。"
+        )
+    return out
+
+
 def build_reply_message(*, from_addr: str, to_text: str, subject: str, full_body: str,
-                        orig: dict | None = None) -> EmailMessage:
+                        orig: dict | None = None, attachments: list[str] | None = None) -> EmailMessage:
     recips = parse_recipients(to_text)
     if not recips:
         raise ReplySendError("收件人邮箱地址格式不正确，请检查后再发送")
+    att_paths = validate_attachments(attachments)
     orig = orig or {}
     msg = EmailMessage()
     msg["From"] = from_addr
@@ -142,6 +172,15 @@ def build_reply_message(*, from_addr: str, to_text: str, subject: str, full_body
         refs = (orig.get("references") or "").strip()
         msg["References"] = (refs + " " + orig["message_id"]).strip()
     msg.set_content(full_body, subtype="plain", charset="utf-8")
+    for path in att_paths:
+        ctype, _ = mimetypes.guess_type(os.path.basename(path))
+        if ctype and "/" in ctype:
+            maintype, subtype = ctype.split("/", 1)
+        else:
+            maintype, subtype = "application", "octet-stream"
+        with open(path, "rb") as fh:
+            data = fh.read()
+        msg.add_attachment(data, maintype=maintype, subtype=subtype, filename=os.path.basename(path))
     return msg
 
 

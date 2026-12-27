@@ -741,8 +741,9 @@ class Engine:
             return ctx
 
     def send_reply(self, account_id: str, *, to_text: str, subject: str,
-                   full_body: str, orig: dict | None = None) -> str:
-        """通过账号 SMTP 发送回复，返回发件人地址。失败抛出 ReplySendError。"""
+                   full_body: str, orig: dict | None = None,
+                   attachments: list[str] | None = None) -> str:
+        """通过账号 SMTP 发送回复（可带文件附件），返回发件人地址。失败抛出 ReplySendError。"""
         account = self.storage.get_account(account_id)
         if not account:
             raise reply_mod.ReplySendError("找不到发件账号（可能已被删除）")
@@ -754,9 +755,11 @@ class Engine:
         )
         msg = reply_mod.build_reply_message(
             from_addr=from_addr, to_text=to_text, subject=subject, full_body=full_body, orig=orig,
+            attachments=attachments,
         )
         reply_mod.send_reply_email(account, settings, msg, from_addr, login_user)
-        self.log("info", self.account_label(account), f"已回复邮件给 {msg['To']}（主题：{msg['Subject']}）")
+        extra = f"，附件 {len(attachments)} 个" if attachments else ""
+        self.log("info", self.account_label(account), f"已回复邮件给 {msg['To']}（主题：{msg['Subject']}{extra}）")
         return from_addr
 
     def manual_action(self, item: dict, target_category: str, scope: str = "sender") -> bool:

@@ -331,7 +331,10 @@ def main():
 
             app.engine.send_reply = fake_send
             ritem = app.current_items[config.PANEL_WHITE][0]
+            app.deiconify()
+            app.update()
             dlg = ReplyDialog(app, app.engine, ritem, cached_body=None)
+            dlg.deiconify()
             app.update()
             # 等待后台加载回调执行
             import time as _time
@@ -351,6 +354,37 @@ def main():
             _mb.showinfo = lambda *a, **k: infos.append(a)
             _mb.showerror = lambda *a, **k: errs.append(a)
             try:
+                # 底部按钮栏和附件栏必须完整落在窗口可视范围内（不被正文 Text 挤出窗口）
+                app.update()
+                dlg_top = dlg.winfo_rooty()
+                dlg_h = dlg.winfo_height()
+                for w in (dlg.btn_send, dlg.btn_add_att):
+                    rel_bottom = w.winfo_rooty() + w.winfo_height() - dlg_top
+                    assert rel_bottom <= dlg_h - 4, f"{w._text} 被挤出窗口底部（rel_bottom={rel_bottom}, h={dlg_h}）"
+                assert dlg_top + dlg_h <= dlg.winfo_screenheight() - 20, "回复窗口超出屏幕底部任务栏区域"
+                # 附件选择、列表显示、去重、大小限制与移除
+                from mail_guard import ui as _ui_mod
+                att1 = os.path.join(tmp, "附件甲.txt")
+                att2 = os.path.join(tmp, "photo.jpg")
+                open(att1, "w", encoding="utf-8").write("hello 附件")
+                open(att2, "wb").write(b"\xff\xd8\xff" + b"x" * 2048)
+                orig_ask = _ui_mod.filedialog.askopenfilenames
+                try:
+                    _ui_mod.filedialog.askopenfilenames = lambda **k: (att1, att2, att1)
+                    dlg.add_attachments()
+                finally:
+                    _ui_mod.filedialog.askopenfilenames = orig_ask
+                assert dlg.attachments == [att1, att2], f"附件去重失败：{dlg.attachments}"
+                assert dlg.att_listbox.winfo_manager(), "添加附件后附件列表未显示"
+                app.update()
+                # 加了附件后发送按钮仍必须在窗口内
+                assert dlg.btn_send.winfo_rooty() + dlg.btn_send.winfo_height() - dlg_top <= dlg.winfo_height() - 4
+                dlg.att_listbox.selection_set(0)
+                dlg.remove_selected_attachments()
+                assert dlg.attachments == [att2], f"移除所选附件失败：{dlg.attachments}"
+                dlg.attachments = [att1, att2]
+                dlg._refresh_attachment_ui()
+
                 dlg.body_text.insert("1.0", "这是我的回复！\n")
                 dlg.send_reply()
                 deadline = _time.time() + 3
@@ -361,6 +395,7 @@ def main():
                 assert len(sent_calls) == 1 and not errs, f"回复未成功调用 engine.send_reply：{errs}"
                 assert "这是我的回复！" in sent_calls[0][1]["full_body"]
                 assert "原邮件正文" in sent_calls[0][1]["full_body"]
+                assert sent_calls[0][1].get("attachments") == [att1, att2], "附件列表未传给 engine.send_reply"
                 assert not dlg.winfo_exists(), "发送成功后对话框应自动关闭"
             finally:
                 _mb.showinfo, _mb.showerror = orig_info, orig_err

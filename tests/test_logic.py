@@ -8,6 +8,8 @@ import shutil
 import sys
 import tempfile
 import time
+import email
+import email.policy
 import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
@@ -1439,6 +1441,52 @@ class TestReply(unittest.TestCase):
                 r.send_reply_email = orig_send
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
+
+
+class TestReplyAttachments(unittest.TestCase):
+    def test_validate_and_build_mime_attachments(self):
+        import tempfile
+        from mail_guard import reply as r
+        with tempfile.TemporaryDirectory() as td:
+            txt_path = os.path.join(td, "行程确认.txt")
+            with open(txt_path, "w", encoding="utf-8") as fh:
+                fh.write("附件里的中文内容：周三下午三点。")
+            bin_path = os.path.join(td, "photo.png")
+            raw_png = b"\x89PNG\r\n\x1a\n" + bytes(range(256))
+            with open(bin_path, "wb") as fh:
+                fh.write(raw_png)
+
+            # 去重且保持顺序
+            validated = r.validate_attachments([txt_path, txt_path, bin_path])
+            self.assertEqual(len(validated), 2)
+            msg = r.build_reply_message(
+                from_addr="lili201126@yahoo.co.jp", to_text="f@example.com", subject="Re: 附件",
+                full_body="见附件。\n", orig={"message_id": "<m1@x>", "references": ""},
+                attachments=[txt_path, bin_path],
+            )
+            self.assertTrue(msg.is_multipart(), "带附件时必须是 multipart/mixed")
+            self.assertEqual(msg.get_content_type(), "multipart/mixed")
+            parsed = email.message_from_bytes(msg.as_bytes(), policy=email.policy.default)
+            parts = list(parsed.walk())
+            texts = [p.get_content() for p in parts if p.get_content_type() == "text/plain"]
+            self.assertTrue(any("见附件。" in t for t in texts), "正文 text/plain 部分丢失")
+            atts = {p.get_filename(): p.get_payload(decode=True) for p in parts if p.get_filename()}
+            self.assertEqual(set(atts.keys()), {"行程确认.txt", "photo.png"}, f"中文附件名解析异常：{atts.keys()}")
+            self.assertIn("周三下午三点", atts["行程确认.txt"].decode("utf-8"))
+            self.assertEqual(atts["photo.png"], raw_png)
+            self.assertEqual(parsed["In-Reply-To"], "<m1@x>")
+
+            with self.assertRaises(r.ReplySendError):
+                r.validate_attachments([os.path.join(td, "missing.pdf")])
+            with self.assertRaises(r.ReplySendError):
+                r.validate_attachments([td])
+            old_max = r.MAX_ATTACHMENT_BYTES
+            try:
+                r.MAX_ATTACHMENT_BYTES = 16
+                with self.assertRaises(r.ReplySendError):
+                    r.validate_attachments([bin_path])
+            finally:
+                r.MAX_ATTACHMENT_BYTES = old_max
 
 
 if __name__ == "__main__":

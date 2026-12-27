@@ -1882,33 +1882,45 @@ class ReplyDialog(BaseDialog):
     PLACEHOLDER = "（正在加载原邮件引用内容…）"
 
     def __init__(self, parent, engine, item, cached_body: str | None = None):
-        super().__init__(parent, f"回复邮件 - {item.subject}", 780, 660)
+        super().__init__(parent, f"回复邮件 - {item.subject}", 800, 640)
         self.app = parent
         self.engine = engine
         self.item = item
         self.context: dict | None = None
+        self.attachments: list[str] = []
         self._closed = False
         self._sending = False
         # 跨线程回调必须经队列由主线程消费，禁止在后台线程里直接调 Tk after()（非 mainloop 下会阻塞）
         self._cb_queue: queue.Queue = queue.Queue()
         self._poll_job = self.after(80, self._poll_callbacks)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
-        self.geometry(f"780x660+{max(0, (sw - 780) // 2)}+{max(4, (sh - 700) // 2)}")
-        self.minsize(620, 500)
+        dlg_w = min(800, sw - 40)
+        dlg_h = min(640, sh - 96)
+        dlg_w = max(520, min(dlg_w, sw - 24))
+        dlg_h = max(460, min(dlg_h, sh - 72))
+        pos_x = max(0, (sw - dlg_w) // 2)
+        pos_y = max(6, (sh - 48 - dlg_h) // 2)
+        self.geometry(f"{dlg_w}x{dlg_h}+{pos_x}+{pos_y}")
+        self.minsize(min(600, sw - 40), min(480, sh - 80))
 
         account = engine.storage.get_account(item.account_id) or {}
-        acc_email = account.get("username") or ""
+        try:
+            cached_login = engine.storage.get_settings().get("imap_login_user:" + item.account_id, "")
+        except Exception:
+            cached_login = ""
+        acc_email = reply_mod.from_address_for(account, cached_login) or account.get("username") or ""
         info_frame = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        info_frame.pack(fill="x", padx=16, pady=(14, 8))
+        info_frame.pack(side="top", fill="x", padx=16, pady=(12, 6))
 
         def _row(r, label, widget):
             tk.Label(info_frame, text=label, bg=CARD, fg=TEXT, font=FONT_B).grid(
-                row=r, column=0, sticky="w", padx=(12, 8), pady=6)
-            widget.grid(row=r, column=1, sticky="ew", padx=(0, 12), pady=6)
+                row=r, column=0, sticky="w", padx=(12, 8), pady=4)
+            widget.grid(row=r, column=1, sticky="ew", padx=(0, 12), pady=4)
             info_frame.columnconfigure(1, weight=1)
 
-        _row(0, "发件账号", tk.Label(info_frame, text=f"{item.account_label}   <{acc_email}>",
-                                      bg=CARD, fg=MUTED, font=FONT, anchor="w", justify="left"))
+        self.sender_label = tk.Label(info_frame, text=f"{item.account_label}   <{acc_email}>",
+                                     bg=CARD, fg=MUTED, font=FONT, anchor="w", justify="left")
+        _row(0, "发件账号", self.sender_label)
         self.to_var = tk.StringVar(value=item.sender)
         self.to_entry = tk.Entry(info_frame, textvariable=self.to_var, font=FONT, relief="solid", bd=1)
         _row(1, "收件人", self.to_entry)
@@ -1916,14 +1928,50 @@ class ReplyDialog(BaseDialog):
         self.subject_entry = tk.Entry(info_frame, textvariable=self.subject_var, font=FONT, relief="solid", bd=1)
         _row(2, "主题", self.subject_entry)
 
+        # 关键：底部按钮栏、状态栏、附件栏先 pack(side="bottom") 固定占位，
+        # 避免正文 Text 控件请求高度过大把底部按钮挤出窗口可视范围。
+        ops = tk.Frame(self, bg=BG)
+        ops.pack(side="bottom", fill="x", padx=16, pady=(6, 12))
+        tk.Label(ops, text="快捷键 Ctrl+Enter 发送", bg=BG, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9)).pack(side="left", padx=(4, 0))
+        self.btn_send = RoundedButton(ops, "发送回复", self.send_reply, width=140, height=38,
+                                      fg="white", bg="#2563EB", hover="#1D4ED8", border="#2563EB",
+                                      bold=True, font_size=10)
+        self.btn_send.pack(side="right", padx=(6, 0))
+        RoundedButton(ops, "取消", self._on_close, width=88, height=38).pack(side="right")
+
+        self.status_var = tk.StringVar(value="" if cached_body is not None else "正在从邮箱读取完整原邮件与回复头信息…")
+        tk.Label(self, textvariable=self.status_var, bg=BG, fg="#2563EB",
+                 font=("Microsoft YaHei UI", 9), anchor="w").pack(side="bottom", fill="x", padx=18)
+
+        self.att_frame = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        self.att_frame.pack(side="bottom", fill="x", padx=16, pady=(4, 4))
+        att_head = tk.Frame(self.att_frame, bg=CARD)
+        att_head.pack(fill="x", padx=8, pady=(6, 4))
+        self.btn_add_att = RoundedButton(att_head, "添加附件", self.add_attachments, width=100, height=30,
+                                         fg="#1D4ED8", bg="#EFF6FF", hover="#DBEAFE", border="#BFDBFE", font_size=9)
+        self.btn_add_att.pack(side="left")
+        self.btn_remove_att = RoundedButton(att_head, "移除所选", self.remove_selected_attachments, width=88, height=30, font_size=9)
+        self.btn_remove_att.pack(side="left", padx=(6, 0))
+        self.btn_clear_att = RoundedButton(att_head, "清空附件", self.clear_attachments, width=84, height=30, font_size=9)
+        self.btn_clear_att.pack(side="left", padx=(6, 0))
+        self.att_summary_var = tk.StringVar()
+        tk.Label(att_head, textvariable=self.att_summary_var, bg=CARD, fg=MUTED,
+                 font=("Microsoft YaHei UI", 9), anchor="e").pack(side="right", padx=(8, 2))
+        self.att_listbox = tk.Listbox(self.att_frame, height=3, font=("Microsoft YaHei UI", 9),
+                                      activestyle="none", selectmode="extended", exportselection=False,
+                                      relief="flat", bg="#F8FAFC", fg=TEXT)
+        self.att_listbox.bind("<Double-Button-1>", self._on_att_double_click)
+        self._refresh_attachment_ui()
+
         hint = tk.Label(self,
                         text="在顶部空白处输入回复内容（下方引用原文可直接编辑或删减）。回复会从该邮件所属邮箱发出。",
                         bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9), anchor="w")
-        hint.pack(fill="x", padx=18, pady=(0, 6))
+        hint.pack(side="top", fill="x", padx=18, pady=(2, 4))
 
         text_wrap = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
-        text_wrap.pack(fill="both", expand=True, padx=16, pady=(0, 8))
-        self.body_text = tk.Text(text_wrap, wrap="word", bg=CARD, fg=TEXT, font=FONT,
+        text_wrap.pack(side="top", fill="both", expand=True, padx=16, pady=(0, 2))
+        self.body_text = tk.Text(text_wrap, wrap="word", bg=CARD, fg=TEXT, font=FONT, height=12,
                                  relief="flat", bd=0, padx=14, pady=10, undo=True)
         sb = ttk.Scrollbar(text_wrap, orient="vertical", command=self.body_text.yview)
         self.body_text.configure(yscrollcommand=sb.set)
@@ -1945,20 +1993,80 @@ class ReplyDialog(BaseDialog):
         self.body_text.mark_set("insert", "1.0")
         self.body_text.focus_set()
 
-        self.status_var = tk.StringVar(value="" if cached_body is not None else "正在从邮箱读取完整原邮件与回复头信息…")
-        tk.Label(self, textvariable=self.status_var, bg=BG, fg="#2563EB",
-                 font=("Microsoft YaHei UI", 9), anchor="w").pack(fill="x", padx=18)
-
-        ops = tk.Frame(self, bg=BG)
-        ops.pack(fill="x", padx=16, pady=(6, 14))
-        self.btn_send = RoundedButton(ops, "发送回复", self.send_reply, width=124, height=36,
-                                      fg="white", bg="#2563EB", hover="#1D4ED8", border="#2563EB",
-                                      bold=True, font_size=10)
-        self.btn_send.pack(side="right", padx=(6, 0))
-        RoundedButton(ops, "取消", self._on_close, width=88, height=36).pack(side="right")
+        self.bind("<Control-Return>", self._on_ctrl_enter)
         self.protocol("WM_DELETE_WINDOW", self._on_close)
 
         threading.Thread(target=self._load_context, daemon=True).start()
+
+    def _on_ctrl_enter(self, _event=None):
+        self.send_reply()
+        return "break"
+
+    def add_attachments(self):
+        if self._sending:
+            return
+        paths = filedialog.askopenfilenames(title="选择要发送的文件（可多选）", parent=self)
+        if not paths:
+            return
+        merged = self.attachments + list(paths)
+        try:
+            validated = reply_mod.validate_attachments(merged)
+        except Exception as exc:
+            messagebox.showwarning("附件不可用", str(exc), parent=self)
+            return
+        self.attachments = validated
+        self._refresh_attachment_ui()
+
+    def remove_selected_attachments(self):
+        if self._sending:
+            return
+        sel = list(self.att_listbox.curselection())
+        if not sel:
+            return
+        self.attachments = [p for i, p in enumerate(self.attachments) if i not in set(sel)]
+        self._refresh_attachment_ui()
+
+    def _on_att_double_click(self, event):
+        if self._sending:
+            return
+        idx = self.att_listbox.nearest(event.y)
+        if 0 <= idx < len(self.attachments):
+            self.attachments.pop(idx)
+            self._refresh_attachment_ui()
+
+    def clear_attachments(self):
+        if self._sending:
+            return
+        self.attachments = []
+        self._refresh_attachment_ui()
+
+    def _refresh_attachment_ui(self):
+        total = sum(os.path.getsize(p) for p in self.attachments if os.path.isfile(p))
+        if self.attachments:
+            names = "、".join(os.path.basename(p) for p in self.attachments[:2])
+            more = f" 等 {len(self.attachments)} 个文件" if len(self.attachments) > 2 else ""
+            self.att_summary_var.set(f"{names}{more}（共 {total / (1024 * 1024):.2f}MB，双击移除）")
+            self.att_listbox.delete(0, "end")
+            for p in self.attachments:
+                try:
+                    size_kb = os.path.getsize(p) / 1024
+                    size_txt = f"{size_kb:.0f} KB" if size_kb < 1024 else f"{size_kb / 1024:.2f} MB"
+                except OSError:
+                    size_txt = "大小未知"
+                self.att_listbox.insert("end", f"{os.path.basename(p)}    ({size_txt})")
+            self.att_listbox.config(height=min(4, max(2, len(self.attachments))))
+            if not self.att_listbox.winfo_manager():
+                self.att_listbox.pack(fill="x", padx=8, pady=(0, 6))
+            self.btn_remove_att.set_enabled(not self._sending)
+            self.btn_clear_att.set_enabled(not self._sending)
+        else:
+            self.att_summary_var.set("可发送文档 / 图片 / 压缩包（总大小上限 18MB）")
+            self.att_listbox.delete(0, "end")
+            if self.att_listbox.winfo_manager():
+                self.att_listbox.pack_forget()
+            self.btn_remove_att.set_enabled(False)
+            self.btn_clear_att.set_enabled(False)
+        self.btn_add_att.set_enabled(not self._sending)
 
     def _schedule_cb(self, fn):
         if self._closed:
@@ -1993,6 +2101,10 @@ class ReplyDialog(BaseDialog):
         self._quote_placeholder = False
         if ctx:
             self.context = ctx
+            account = self.engine.storage.get_account(self.item.account_id) or {}
+            fa = reply_mod.from_address_for(account, ctx.get("login_user", ""),
+                                            ctx.get("delivered_to", ""), ctx.get("to_header", ""))
+            self.sender_label.config(text=f"{self.item.account_label}   <{fa or (account.get('username') or '')}>")
             # 用户尚未手动改过收件人时才用 Reply-To 覆盖默认发件人
             if self.to_var.get().strip() == (self.item.sender or "").strip():
                 self.to_var.set(ctx.get("to") or self.item.sender)
@@ -2027,16 +2139,23 @@ class ReplyDialog(BaseDialog):
             messagebox.showwarning("正文为空", "请先输入回复内容", parent=self)
             return
         subject = self.subject_var.get().strip() or reply_mod.reply_subject(self.item.subject)
+        att_list = list(self.attachments)
+        try:
+            reply_mod.validate_attachments(att_list)
+        except Exception as exc:
+            messagebox.showwarning("附件不可用", str(exc), parent=self)
+            return
         self._sending = True
         self.btn_send.set_text("发送中…")
         self.btn_send.set_enabled(False)
-        self.status_var.set("正在通过邮箱 SMTP 发送回复，请稍候…")
+        self._refresh_attachment_ui()
+        self.status_var.set("正在通过邮箱 SMTP 发送回复（含附件时文件较大需多等几秒），请稍候…")
 
         def _run():
             try:
                 from_addr = self.engine.send_reply(
                     self.item.account_id, to_text=to_text, subject=subject,
-                    full_body=full_body, orig=self.context,
+                    full_body=full_body, orig=self.context, attachments=att_list,
                 )
             except Exception as exc:
                 err = str(exc)
@@ -2050,6 +2169,7 @@ class ReplyDialog(BaseDialog):
         if self._closed or not self.winfo_exists():
             return
         self._sending = False
+        self._refresh_attachment_ui()
         if error:
             self.btn_send.set_text("发送回复")
             self.btn_send.set_enabled(True)

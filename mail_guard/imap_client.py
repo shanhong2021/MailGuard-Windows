@@ -567,9 +567,11 @@ class IMAPSession:
                     continue
                 meta = item[0] if isinstance(item[0], bytes) else b""
                 payload = item[1] if isinstance(item[1], bytes) else b""
-                m = re.match(rb"^\s*(\d+)\s+\(UID\s+(\d+)", meta)
+                # 不同服务器 UID 位置不同：QQ 常见 `(UID 123 BODY[...]`，
+                # 雅虎是 `(FLAGS (...) UID 123 BODY[...]`，必须在整个响应段里搜索 UID 令牌
+                m = re.search(rb"\bUID\s+(\d+)", meta)
                 if m:
-                    current_uid = m.group(2).decode("ascii")
+                    current_uid = m.group(1).decode("ascii")
                 if current_uid is None:
                     continue
                 entry = grouped.setdefault(current_uid, {"head": b"", "flags": ""})

@@ -213,10 +213,41 @@ def main():
         app._choose_provider_label("Gmail", next(t for t, k in app.provider_combos["Gmail"]["choices"]
                                                  if k == gmail_acc["id"]))
         assert app.account_filter == gmail_acc["id"], "自绘卡片下拉回调未生效"
+        app.account_filter = "provider:QQ"
+        app._render_table()
         assert app.nav_buttons[config.PANEL_WHITE]._text.endswith("1"), "按 QQ 筛选后白箱数量混入了 Gmail"
         # 点「全部账号」恢复
         app.set_account_filter(None)
         assert app.account_filter is None and len(app._visible_items()) == 2
+        # 自定义文件夹视图：选中文件夹后主列表显示该文件夹邮件，支持加入名单与删除，切回面板自动恢复
+        orig_submit = app.worker.submit
+        try:
+            app.worker.submit = lambda _task: None
+            app._set_folder_choices(["朋友", "工作"])
+            assert "朋友" in list(app.folder_combo["values"])
+            app.open_custom_folder("朋友")
+            folder_items = [fake_item("folder", qq1["id"], "QQ", uid="f1"),
+                            fake_item("folder", gmail_acc["id"], "Gmail", uid="f2")]
+            app._on_extra_event("folder_items", ("朋友", folder_items))
+            assert app.custom_folder == "朋友"
+            assert app.panel_title.cget("text") == "朋友"
+            assert len(app._visible_items()) == 2, "自定义文件夹未显示邮件"
+            assert app._can_clear() is True, "自定义文件夹中应允许勾选删除"
+            visible = {c for c, b in app.action_buttons.items() if b.winfo_manager()}
+            assert visible == {config.CAT_WHITE, config.CAT_BLACK, config.CAT_CODE}, f"自定义文件夹按钮错误：{visible}"
+            # 账号独立筛选在自定义文件夹视图同样生效
+            app.set_account_filter(qq1["id"])
+            assert [i.account_id for i in app._visible_items()] == [qq1["id"]]
+            app._clear_account_filter()
+            # 后台推送四面板数据时不应打断当前自定义文件夹视图
+            app._apply_panels({p: list(app.current_items.get(p, [])) for p in config.PANELS})
+            assert app.custom_folder == "朋友" and len(app._visible_items()) == 2
+            app.switch_panel(config.PANEL_WHITE)
+            assert app.custom_folder is None and app.folder_var.get() == "选择自定义文件夹…"
+            assert app.panel_title.cget("text") == config.PANEL_TITLES[config.PANEL_WHITE]
+            assert len(app._visible_items()) == 2
+        finally:
+            app.worker.submit = orig_submit
         assert "HotmailJP" in config.PROVIDERS, "Hotmail 日本预设缺失"
         # 加入名单范围弹窗：整域按品牌根域名给出，可选“整个域名 / 仅此地址”
         sd = ScopeDialog(app, "ae-item-radar45@newarrival.aliexpress.com", config.CAT_BLACK)

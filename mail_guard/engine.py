@@ -65,6 +65,9 @@ class Engine:
         self.progress = emit_progress
         self.status = emit_status
         self.panels_ready = emit_panels
+        # 可选扩展回调：自定义文件夹列表 / 自定义文件夹邮件列表（UI 注入，避免改动构造函数签名）
+        self.on_extra: Callable[[str, object], None] | None = None
+        self._custom_items: dict[str, list[MailItem]] = {}
         self._last_panels: dict[str, list[MailItem]] = {}
         self._auth_cooldown: dict[str, float] = {}
         self._auth_fails: dict[str, int] = {}
@@ -455,6 +458,7 @@ class Engine:
             for m in self._last_panels.get(p, []):
                 prev_by_acc.setdefault(m.account_id, {}).setdefault(p, []).append(m)
         keep_accs: set[str] = set()
+        folder_set: set[str] = set()
 
         def merged() -> dict[str, list[MailItem]]:
             out = {p: list(v) for p, v in result.items()}
@@ -479,6 +483,9 @@ class Engine:
                     junk_raw = session.find_junk_folder()
                     if not junk_raw:
                         self.log("warn", label, "未找到原生垃圾箱，垃圾箱面板将跳过此账号")
+                    for fname in session.folders:
+                        if self._is_custom_folder_name(session, fname):
+                            folder_set.add(fname)
 
                     def fetch_folder(display_name: str, panel: str, white_only: bool = False):
                         if session.select(display_name) < 1:
@@ -548,7 +555,105 @@ class Engine:
         final = merged()
         self._emit_panels(final)
         self._save_panels_cache(force=True)
+        if folder_set:
+            self._emit_extra("folders", sorted(folder_set))
         return final
+
+    # ---------- 自定义文件夹浏览（查看被分到「朋友」等邮箱自带文件夹里的邮件） ----------
+    def _emit_extra(self, kind: str, payload) -> None:
+        if self.on_extra:
+            try:
+                self.on_extra(kind, payload)
+            except Exception:
+                pass
+
+    def _is_custom_folder_name(self, session: IMAPSession, name: str) -> bool:
+        low = (name or "").strip().lower()
+        if not low or name in (config.FOLDER_CODE, config.FOLDER_GREY):
+            return False
+        excluded = {
+            "inbox", "sent", "sent messages", "draft", "drafts", "trash", "deleted",
+            "deleted messages", "bulk mail", "junk", "spam", "junk email", "迷惑メール",
+            "垃圾邮件", "垃圾箱", "已发送", "草稿", "已删除",
+        }
+        if low in excluded or low == "[gmail]" or low.startswith("[gmail]/"):
+            return False
+        junk_raw = session.find_junk_folder()
+        if junk_raw and (name == junk_raw or name == self._display_for_raw(session, junk_raw)):
+            return False
+        return True
+
+    def list_custom_folders(self) -> list[str]:
+        settings = self._settings()
+        names: set[str] = set()
+        for account in self.enabled_accounts():
+            label = self.account_label(account)
+            try:
+                with self._session(account, settings) as session:
+                    self.status(account["id"], "online")
+                    for fname in session.folders:
+                        if self._is_custom_folder_name(session, fname):
+                            names.add(fname)
+            except _CooldownSkip:
+                continue
+            except Exception as exc:
+                self.log("warn", label, f"获取自定义文件夹列表失败（跳过）：{exc}")
+        result = sorted(names)
+        self._emit_extra("folders", result)
+        return result
+
+    def load_custom_folder(self, folder_name: str) -> list[MailItem]:
+        """读取某个自定义文件夹里的邮件（只读展示，不自动移动其中邮件）。失败账号保留其上次数据。"""
+        folder_name = (folder_name or "").strip()
+        if not folder_name:
+            return []
+        settings = self._settings()
+        shades = self.account_shades()
+        cap = int(settings.get("max_fetch_per_folder", 500))
+        prev_by_acc: dict[str, list[MailItem]] = {}
+        for m in self._custom_items.get(folder_name, []):
+            prev_by_acc.setdefault(m.account_id, []).append(m)
+        merged_items: list[MailItem] = []
+        accounts = self.enabled_accounts()
+        for idx, account in enumerate(accounts, start=1):
+            acc_id = account["id"]
+            label = self.account_label(account)
+            self.progress(idx, len(accounts), f"正在读取文件夹【{folder_name}】{label} …")
+            fresh: list[MailItem] = []
+            ok = False
+            disp_found = folder_name
+            try:
+                with self._session(account, settings) as session:
+                    self.status(acc_id, "online")
+                    if folder_name in session.folders:
+                        disp_found = folder_name
+                    else:
+                        low_map = {k.lower(): k for k in session.folders}
+                        disp_found = low_map.get(folder_name.lower(), "")
+                    if not disp_found:
+                        ok = True  # 该账号没有同名文件夹，正常返回 0 封
+                    else:
+                        session.select(disp_found)
+                        uids = session.search_uids("ALL")[-cap:]
+                        for mail in session.fetch_headers_batch(uids):
+                            fresh.append(self._make_item(account, shades.get(acc_id, 0), "folder",
+                                                        disp_found, mail))
+                        ok = True
+                        self.log("info", label, f"文件夹【{disp_found}】读取到 {len(fresh)} 封邮件")
+            except _CooldownSkip:
+                ok = False
+            except NetworkError as exc:
+                self.status(acc_id, "offline")
+                self.log("error", label, f"读取文件夹【{folder_name}】失败：{exc}")
+                self._handle_auth_failure(acc_id, label, exc)
+            except Exception as exc:
+                self.status(acc_id, "offline")
+                self.log("error", label, f"读取文件夹【{folder_name}】异常：{exc}")
+            merged_items.extend(fresh if ok else prev_by_acc.get(acc_id, []))
+        merged_items.sort(key=self._sort_key, reverse=True)
+        self._custom_items[folder_name] = merged_items
+        self._emit_extra("folder_items", (folder_name, merged_items))
+        return merged_items
 
     def _scan_accounts(self, accounts: list[dict]) -> None:
         total = max(1, len(accounts))
@@ -688,12 +793,18 @@ class Engine:
                     if dest_display not in dest_names:
                         dest_names.append(dest_display)
 
-                    # 源文件夹：INBOX / 验证码箱 / 灰箱 / 原生垃圾箱 中除目标外的全部
+                    # 源文件夹：INBOX / 验证码箱 / 灰箱 / 原生垃圾箱 中除目标外的全部；
+                    # 若本次操作是从某个自定义文件夹（如「朋友」）发起的，也一并归拢该文件夹里的同发件人邮件
                     sources: list[tuple[str, str]] = []
                     seen_raw: set[str] = set()
                     junk_display = self._display_for_raw(session, junk_raw)
-                    for disp, raw in (("INBOX", "INBOX"), (config.FOLDER_CODE, code_raw),
-                                      (config.FOLDER_GREY, grey_raw), (junk_display, junk_raw)):
+                    candidates = [("INBOX", "INBOX"), (config.FOLDER_CODE, code_raw),
+                                  (config.FOLDER_GREY, grey_raw), (junk_display, junk_raw)]
+                    extra_folder = (item.get("folder") or "").strip()
+                    if extra_folder and extra_folder in session.folders and extra_folder not in (
+                            "INBOX", config.FOLDER_CODE, config.FOLDER_GREY, junk_display):
+                        candidates.append((extra_folder, session.folders[extra_folder]))
+                    for disp, raw in candidates:
                         if not raw or not disp or raw in seen_raw or raw == dest_raw:
                             continue
                         seen_raw.add(raw)

@@ -451,6 +451,8 @@ class Worker(threading.Thread):
     def _priority(kind: str) -> int:
         if kind in Worker.URGENT_KINDS:
             return 0
+        if kind in ("folder_view", "folder_list"):
+            return 3  # 用户点选自定义文件夹时优先打开
         if kind in ("startup", "panels_only"):
             return 5
         return 9  # 定时刷新排最后
@@ -497,6 +499,10 @@ class Worker(threading.Thread):
                     self.engine.rescan_account(task[1])
                 elif kind == "panels_only":
                     self.engine.load_panels()
+                elif kind == "folder_view":
+                    self.engine.load_custom_folder(task[1])
+                elif kind == "folder_list":
+                    self.engine.list_custom_folders()
                 elif kind == "manual":
                     item, target = task[1], task[2]
                     scope = task[3] if len(task) > 3 else "sender"
@@ -548,6 +554,10 @@ class App(tk.Tk):
         self._preview_key: str | None = None
         self._pending_panels = None
         self._panels_job = None
+        self.custom_folder: str | None = None
+        self.custom_items: list = []
+        self._custom_loading = False
+        self._folder_reload_queued = False
 
         def emit(kind, payload=None):
             if not self._destroyed:
@@ -563,6 +573,7 @@ class App(tk.Tk):
             lambda aid, st: emit("status", (aid, st)),
             lambda data: emit("panels", data),
         )
+        self.engine.on_extra = lambda kind, payload: emit("extra", (kind, payload))
         self.worker = Worker(self.engine, emit)
         self.engine.should_yield = self.worker.has_urgent
         self._build_ui()
@@ -596,7 +607,7 @@ class App(tk.Tk):
 
     def _can_clear(self) -> bool:
         # 后台同步期间也允许勾选删除：Worker 为单线程队列，会等当前同步完成后串行执行，不会冲突
-        return self.current_panel in CLEARABLE_PANELS
+        return self.custom_folder is not None or self.current_panel in CLEARABLE_PANELS
 
     def _sync_android_release(self):
         """后台静默同步安卓最新版本；手机端发新版后电脑版二维码自动跟随更新。"""
@@ -635,7 +646,7 @@ class App(tk.Tk):
                  bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w", pady=(1, 0))
         right = tk.Frame(header, bg=CARD)
         right.pack(side="right", padx=20)
-        self.btn_refresh = RoundedButton(right, "刷新同步", lambda: self.worker.submit(("refresh",)),
+        self.btn_refresh = RoundedButton(right, "刷新同步", self.manual_refresh_all,
                                          width=104, fg="white", bg=PRIMARY, hover="#1D4ED8", border=PRIMARY, bold=True)
         self.btn_refresh.pack(side="left", padx=5)
         self.btn_rules = RoundedButton(right, "名单管理", self.open_rules_dialog, width=96)
@@ -690,12 +701,28 @@ class App(tk.Tk):
                               border="#E5EAF2", bold=True, font_size=10)
             b.pack(padx=12, pady=4)
             self.nav_buttons[panel] = b
+
+        # 自定义文件夹入口：查看被邮箱自身规则分到「朋友」「工作」等文件夹里的邮件
+        f_head = tk.Frame(nav, bg=CARD)
+        f_head.pack(fill="x", padx=14, pady=(12, 4))
+        tk.Label(f_head, text="邮箱文件夹", bg=CARD, fg=MUTED, font=FONT_B).pack(side="left")
+        f_reload = tk.Label(f_head, text="刷新", bg=CARD, fg=PRIMARY,
+                            font=("Microsoft YaHei UI", 8), cursor="hand2")
+        f_reload.pack(side="right")
+        f_reload.bind("<Button-1>", lambda _e: self.refresh_folder_list())
+        self.folder_var = tk.StringVar(value="选择自定义文件夹…")
+        self.folder_combo = ttk.Combobox(nav, textvariable=self.folder_var, state="readonly",
+                                         font=("Microsoft YaHei UI", 9), width=18)
+        self.folder_combo["values"] = ["选择自定义文件夹…"]
+        self.folder_combo.pack(padx=12, pady=(0, 4), fill="x")
+        self.folder_combo.bind("<<ComboboxSelected>>", self._on_folder_combo_selected)
+
         tip = tk.Label(
             nav,
             text="规则说明\n• 自动仅识别验证码\n• 其余新邮件自动进灰箱\n• Shift+点击可连续勾选\n• Ctrl+A 全选当前面板\n• 勾选后可删除选中邮件\n• 删除需二次确认，不整箱清空\n• 同发件人加入分类会一并归拢",
             bg="#F8FAFD", fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left", anchor="w",
         )
-        tip.pack(fill="x", padx=12, pady=(18, 12), ipadx=8, ipady=10)
+        tip.pack(fill="x", padx=12, pady=(10, 10), ipadx=8, ipady=8)
 
         right = tk.Frame(body, bg=BG)
         right.pack(side="left", fill="both", expand=True)
@@ -790,12 +817,18 @@ class App(tk.Tk):
             self.on_panels(payload)
         elif kind == "busy":
             self.on_busy(payload)
+        elif kind == "extra":
+            sub_kind, sub_payload = payload
+            self._on_extra_event(sub_kind, sub_payload)
         elif kind == "action_done":
             ok, info = payload
             if ok:
                 self.status_label.config(text=f"操作完成：{info}")
             else:
                 self.status_label.config(text=f"操作未完成：{info}（详情见运行日志）")
+            if self.custom_folder and not self._folder_reload_queued:
+                self._folder_reload_queued = True
+                self.after(150, self._submit_folder_reload)
 
     def on_progress(self, current, total, text):
         self.progress_row.pack(fill="x")
@@ -1064,7 +1097,69 @@ class App(tk.Tk):
         )
 
     # ---------- 面板 ----------
+    def manual_refresh_all(self):
+        self.worker.submit(("refresh",))
+        if self.custom_folder:
+            self.worker.submit(("folder_view", self.custom_folder))
+        self.refresh_folder_list()
+
+    def refresh_folder_list(self):
+        if not [a for a in self.storage.get_accounts() if a.get("enabled", True)]:
+            return
+        self.worker.submit(("folder_list",))
+
+    def _on_folder_combo_selected(self, _event=None):
+        val = self.folder_var.get()
+        if val and val != "选择自定义文件夹…":
+            self.open_custom_folder(val)
+
+    def _set_folder_choices(self, names):
+        vals = ["选择自定义文件夹…"] + [n for n in names if n]
+        self.folder_combo["values"] = vals
+        if self.custom_folder is None:
+            self.folder_var.set(vals[0])
+        else:
+            self.folder_var.set(self.custom_folder)
+
+    def _on_extra_event(self, kind: str, payload):
+        if kind == "folders":
+            self._set_folder_choices(payload)
+        elif kind == "folder_items":
+            folder_name, items = payload
+            if self.custom_folder and folder_name == self.custom_folder:
+                self.custom_items = list(items)
+                self._custom_loading = False
+                self._render_table(keep_selection=True)
+                self.status_label.config(text=f"文件夹【{folder_name}】已加载 {len(items)} 封邮件（只读展示）")
+
+    def open_custom_folder(self, folder_name: str):
+        """切换到某个自定义文件夹视图：展示该文件夹全部邮件（只读加载，不改动服务器分类）。"""
+        self.custom_folder = folder_name
+        self.custom_items = []
+        self._custom_loading = True
+        self.folder_var.set(folder_name)
+        for b in self.nav_buttons.values():
+            b.set_colors(fg="#475569", bg="#FFFFFF", hover="#F0F5FF", border="#E5EAF2")
+        self.panel_title.config(text=folder_name)
+        self.var_select_all.set(False)
+        for b in self.action_buttons.values():
+            b.pack_forget()
+        for cat in PANEL_BUTTONS[config.PANEL_GREY]:
+            self.action_buttons[cat].pack(side="left", padx=4)
+        self._render_table(keep_selection=False)
+        self.status_label.config(text=f"正在读取文件夹【{folder_name}】…")
+        self.worker.submit(("folder_view", folder_name))
+
+    def _submit_folder_reload(self):
+        self._folder_reload_queued = False
+        if self.custom_folder and not self._destroyed:
+            self.worker.submit(("folder_view", self.custom_folder))
+
     def switch_panel(self, panel):
+        self.custom_folder = None
+        self._custom_loading = False
+        if hasattr(self, "folder_var"):
+            self.folder_var.set("选择自定义文件夹…")
         self.current_panel = panel
         for p, b in self.nav_buttons.items():
             b.set_colors(fg="#1D4ED8" if p == panel else "#475569",
@@ -1102,7 +1197,9 @@ class App(tk.Tk):
 
     def _items_for(self, panel: str):
         """按当前选中的账号范围返回某个面板的邮件：选了单个账号时各面板只显示该账号自己的邮件。"""
-        items = self.current_items.get(panel, [])
+        return self._filter_scope(self.current_items.get(panel, []))
+
+    def _filter_scope(self, items: list):
         if self.account_filter:
             if self.account_filter.startswith("provider:"):
                 provider = self.account_filter.split(":", 1)[1]
@@ -1111,6 +1208,8 @@ class App(tk.Tk):
         return items
 
     def _visible_items(self):
+        if self.custom_folder is not None:
+            return self._filter_scope(self.custom_items)
         return self._items_for(self.current_panel)
 
     def _scope_label(self) -> str:
@@ -1132,6 +1231,13 @@ class App(tk.Tk):
     def _empty_hint(self, visible_items: list) -> str:
         if visible_items:
             return ""
+        if self.custom_folder is not None:
+            if self._custom_loading:
+                return f"正在读取文件夹【{self.custom_folder}】，请稍候…"
+            if self.account_filter:
+                return f"当前账号筛选下，文件夹【{self.custom_folder}】暂无邮件\n点上方琥珀色徽标或【全部账号】可查看其它账号"
+            return (f"文件夹【{self.custom_folder}】暂无邮件\n"
+                    "若刚在邮箱网页端移动过邮件，可点上方【刷新同步】重新读取")
         if self.account_filter:
             scope = self._scope_label()
             return (f"{scope} 在本面板暂无邮件\n"
@@ -1152,7 +1258,9 @@ class App(tk.Tk):
     def _render_table(self, keep_selection: bool = False):
         items = self._visible_items()
         self._update_nav_counts()
-        if self.account_filter:
+        if self.custom_folder and self._custom_loading:
+            self.panel_count.config(text=f"{len(items)} 封 · 读取中…", bg="#EEF2FF", fg=PRIMARY, cursor="")
+        elif self.account_filter:
             # 选中某个账号/某类邮箱后各面板独立计数；琥珀色徽标仅显示该范围数量（点此恢复全部账号）
             self.panel_count.config(text=f"{len(items)} 封 · 仅 {self._scope_label()}（点此看全部）",
                                     bg="#FEF3C7", fg="#B45309", cursor="hand2")

@@ -1117,5 +1117,103 @@ class TestFolderSubscribe(unittest.TestCase):
         self.assertTrue(warnings)
 
 
+class TestCustomFolders(unittest.TestCase):
+    def test_batch_headers_parse_yahoo_flags_before_uid_format(self):
+        """雅虎 IMAP 批量 FETCH 响应格式为 `(FLAGS (...) UID 10001 BODY[...]`，UID 不在括号首位。"""
+        from mail_guard.imap_client import IMAPSession
+        raw = build_raw_mail("lili200708@qq.com", "テスト01", "正文")
+
+        class Conn:
+            def uid(self, cmd, uid_set, query):
+                assert cmd == "FETCH"
+                return ("OK", [
+                    (b"1 (FLAGS (\\Seen) UID 10001 BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {" +
+                        str(len(raw)).encode() + b"}", raw),
+                    b")",
+                    (b"2 (FLAGS (\\Seen \\Flagged) UID 10002 BODY[HEADER.FIELDS (FROM SUBJECT DATE)] {" +
+                        str(len(raw)).encode() + b"}", raw),
+                    b")",
+                ])
+        sess = IMAPSession({"provider": "YahooJP"}, {"max_retries": 0})
+        sess.conn = Conn()
+        mails = sess.fetch_headers_batch(["10001", "10002"])
+        self.assertEqual([m.uid for m in mails], ["10001", "10002"])
+        self.assertEqual(mails[0].sender, "lili200708@qq.com")
+        self.assertEqual(mails[0].subject, "テスト01")
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="mailguard_cf_")
+        self.s = Storage(self.tmp)
+        self.acc = self.s.add_account({"provider": "YahooJP", "username": "u@yahoo.co.jp", "auth_code": "pw"})
+        self.s.add_account({"provider": "Gmail", "username": "g@gmail.com", "auth_code": "pw"})
+        self.extra = []
+        self.engine = Engine(self.s, lambda *a: None, lambda *a: None, lambda *a: None, lambda d: None)
+        self.engine.on_extra = lambda kind, payload: self.extra.append((kind, payload))
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def _make_sessions(self):
+        import mail_guard.engine as eng_mod
+        ysess = FakeSession(self.s.get_accounts()[0], {})
+        ysess.folders.update({"朋友": encode_mutf7("朋友"), "Sent": "Sent", "Bulk Mail": "Bulk Mail"})
+        ysess.data["朋友"] = [
+            ("10001", build_raw_mail("lili200708@qq.com", "テスト01", "body1")),
+            ("10002", build_raw_mail("other@example.com", "テスト02", "body2")),
+        ]
+        ysess.data["Sent"] = []
+        ysess.data["Bulk Mail"] = []
+        gsess = FakeSession(self.s.get_accounts()[1], {})
+        gsess.folders.update({"朋友": encode_mutf7("朋友"), "工作": encode_mutf7("工作")})
+        gsess.data["朋友"] = [("55", build_raw_mail("lili200708@qq.com", "Gmail侧的朋友邮件", "b3"))]
+        gsess.data["工作"] = []
+        orig = eng_mod.IMAPSession
+        eng_mod.IMAPSession = lambda a, s: (ysess if a["provider"] == "YahooJP" else gsess)
+        return eng_mod, orig, ysess, gsess
+
+    def test_list_and_load_custom_folder_readonly_and_failure_keeps(self):
+        eng_mod, orig, ysess, gsess = self._make_sessions()
+        try:
+            names = self.engine.list_custom_folders()
+            self.assertIn("朋友", names)
+            self.assertIn("工作", names)
+            for excluded in ("INBOX", "验证码箱", "灰箱", "Bulk Mail", "Sent"):
+                self.assertNotIn(excluded, names)
+            # 订阅弹窗/系统文件夹排除规则不误伤「朋友」等自定义夹
+            items = self.engine.load_custom_folder("朋友")
+            self.assertEqual(len(items), 3)
+            self.assertEqual({i.folder for i in items}, {"朋友"})
+            self.assertTrue(all(i.panel == "folder" for i in items))
+            self.assertEqual(ysess.moves, [], "只读查看自定义文件夹不得移动邮件")
+            self.assertEqual(len(ysess.data["朋友"]), 2)
+            # 模拟雅虎读取失败：保留雅虎在「朋友」的上次数据，Gmail 正常更新
+            self.assertTrue(any(k == "folder_items" and len(v[1]) == 3
+                                for k, v in self.extra if k == "folder_items"))
+            eng_mod.IMAPSession = lambda a, s: (_ for _ in ()).throw(NetworkError("yahoo down")) \
+                if a["provider"] == "YahooJP" else gsess
+            items2 = self.engine.load_custom_folder("朋友")
+            self.assertEqual(len(items2), 3, "雅虎失败时应保留其上次读取的邮件，而不是清零")
+        finally:
+            eng_mod.IMAPSession = orig
+
+    def test_manual_action_from_custom_folder_moves_matching_in_that_folder(self):
+        eng_mod, orig, ysess, gsess = self._make_sessions()
+        try:
+            # 明确选中 lili200708@qq.com 在「朋友」里的邮件
+            target = next(m for m in self.engine.load_custom_folder("朋友")
+                          if m.account_id == self.acc["id"] and m.sender == "lili200708@qq.com")
+            self.engine._last_panels = {p: [] for p in config.PANELS}
+            ok = self.engine.manual_action(target.to_dict(), config.CAT_BLACK, scope="sender")
+            self.assertTrue(ok)
+            # 「朋友」里 lili200708@qq.com 被移去垃圾箱，other@example.com 保留在「朋友」
+            self.assertEqual(len(ysess.data["朋友"]), 1)
+            remaining_sender = parse_message(ysess.data["朋友"][0][1], "x").sender
+            self.assertEqual(remaining_sender, "other@example.com")
+            junk_n = len(ysess.data.get("Junk", [])) + len(ysess.data.get("[Gmail]/Spam", []))
+            self.assertGreaterEqual(junk_n, 1, "邮件应移入原生垃圾箱")
+        finally:
+            eng_mod.IMAPSession = orig
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -11,7 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from mail_guard import config
 from mail_guard.engine import MailItem
 from mail_guard.storage import Storage
-from mail_guard.ui import AccountDialog, App, PANEL_BUTTONS, ScopeDialog, Worker
+from mail_guard.ui import AccountDialog, App, PANEL_BUTTONS, ReplyDialog, ScopeDialog, Worker
 
 
 def fake_item(panel: str, account_id: str = "a1", provider: str = "QQ", uid: str = "1") -> MailItem:
@@ -300,6 +300,73 @@ def main():
         assert sd4.domain == "" and sd4.sender == "a@brand-a.com"
         sd4._choose("domain")
         assert sd4.result == "domain"
+
+        # 回复邮件：选中行时按钮亮起，无选中变灰；ReplyDialog 支持 Reply-To 覆盖、引用更新与发送回调
+        app.switch_panel(config.PANEL_WHITE)
+        app.current_items[config.PANEL_WHITE] = [fake_item(config.PANEL_WHITE, uid="r1")]
+        app._render_table()
+        app.mail_list.selected = -1
+        app._refresh_buttons()
+        assert not app.btn_reply._enabled, "未选中邮件时回复按钮不应可用"
+        app.mail_list.selected = 0
+        app._refresh_buttons()
+        assert app.btn_reply._enabled, "选中邮件后回复按钮仍灰色"
+        assert app.btn_reply.winfo_rootx() + app.btn_reply.winfo_width() < app.btn_clear.winfo_rootx(), \
+            "回复按钮与右侧删除按钮重叠或超出工具栏"
+
+        orig_fetch_ctx = app.engine.fetch_reply_context
+        orig_send_reply = app.engine.send_reply
+        try:
+            app.engine.fetch_reply_context = lambda aid, folder, uid: {
+                "to": "replyto@example.com", "subject": "Re: 测试邮件",
+                "message_id": "<m-1@x>", "references": "", "orig_from": "a <a@example.com>",
+                "orig_date": "2026-12-26 10:00", "orig_subject": "测试邮件", "body": "原邮件正文",
+                "delivered_to": "", "to_header": "", "login_user": "",
+            }
+            sent_calls = []
+
+            def fake_send(aid, **kw):
+                sent_calls.append((aid, kw))
+                return "me@qq.com"
+
+            app.engine.send_reply = fake_send
+            ritem = app.current_items[config.PANEL_WHITE][0]
+            dlg = ReplyDialog(app, app.engine, ritem, cached_body=None)
+            app.update()
+            # 等待后台加载回调执行
+            import time as _time
+            deadline = _time.time() + 3
+            while dlg.context is None and _time.time() < deadline:
+                _time.sleep(0.02)
+                app.update()
+            app.update()
+            assert dlg.context is not None, "ReplyDialog 未拉取到回复上下文"
+            assert dlg.to_var.get() == "replyto@example.com", "Reply-To 未优先作为收件人"
+            assert dlg.subject_var.get() == "Re: 测试邮件"
+            assert "原邮件正文" in dlg.body_text.get("quote_start", "end"), "引用正文未插入引用区"
+            # 模拟用户输入回复正文后发送（不弹模态框阻塞，直接替换 messagebox）
+            import tkinter.messagebox as _mb
+            orig_info, orig_err = _mb.showinfo, _mb.showerror
+            infos, errs = [], []
+            _mb.showinfo = lambda *a, **k: infos.append(a)
+            _mb.showerror = lambda *a, **k: errs.append(a)
+            try:
+                dlg.body_text.insert("1.0", "这是我的回复！\n")
+                dlg.send_reply()
+                deadline = _time.time() + 3
+                while not infos and not errs and _time.time() < deadline:
+                    _time.sleep(0.03)
+                    app.update()
+                app.update()
+                assert len(sent_calls) == 1 and not errs, f"回复未成功调用 engine.send_reply：{errs}"
+                assert "这是我的回复！" in sent_calls[0][1]["full_body"]
+                assert "原邮件正文" in sent_calls[0][1]["full_body"]
+                assert not dlg.winfo_exists(), "发送成功后对话框应自动关闭"
+            finally:
+                _mb.showinfo, _mb.showerror = orig_info, orig_err
+        finally:
+            app.engine.fetch_reply_context = orig_fetch_ctx
+            app.engine.send_reply = orig_send_reply
         app.on_close()
 
         # 后台任务优先级：人工加入/删除必须排在自动同步前，且定时刷新不堆积

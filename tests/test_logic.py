@@ -1242,5 +1242,204 @@ class TestCustomFolders(unittest.TestCase):
             eng_mod.IMAPSession = orig
 
 
+class TestReply(unittest.TestCase):
+    def _raw_with_reply_headers(self) -> bytes:
+        raw = build_raw_mail("friend@example.jp", "请确认行程", "下周三下午三点见，如何？", "utf-8")
+        extra = (b"Reply-To: reply-desk@example.jp\r\n"
+                 b"Message-ID: <orig-123@example.jp>\r\n"
+                 b"References: <root-1@example.jp>\r\n"
+                 b"Delivered-To: me@yahoo.co.jp\r\n")
+        return raw.replace(b"Subject:", extra + b"Subject:", 1)
+
+    def test_subject_recipients_and_quote(self):
+        from mail_guard import reply as r
+        self.assertEqual(r.reply_subject("你好"), "Re: 你好")
+        self.assertEqual(r.reply_subject("Re: 你好"), "Re: 你好")
+        self.assertEqual(r.reply_subject("  "), "Re: (无主题)")
+        self.assertEqual(r.parse_recipients("a@x.com，b@y.com; a@x.com"), ["a@x.com", "b@y.com"])
+        self.assertEqual(r.parse_recipients("not-an-address"), [])
+        quote = r.format_quote({"orig_from": "张三 <z@x.com>", "orig_date": "2026-12-27 10:00",
+                                "orig_subject": "你好"}, "第一行\n\n第二行")
+        self.assertIn("发件人：张三 <z@x.com>", quote)
+        self.assertIn("> 第一行", quote)
+        self.assertIn("> 第二行", quote)
+
+    def test_build_message_headers_and_recipient_error(self):
+        from mail_guard import reply as r
+        orig = {"message_id": "<orig-123@example.jp>", "references": "<root-1@example.jp>",
+                "orig_subject": "请确认行程"}
+        body = "没问题，下周三见。\n\n" + r.format_quote(orig, "下周三下午三点见")
+        msg = r.build_reply_message(from_addr="me@qq.com", to_text="friend@example.jp",
+                                    subject=r.reply_subject(orig["orig_subject"]), full_body=body, orig=orig)
+        self.assertEqual(msg["From"], "me@qq.com")
+        self.assertEqual(msg["To"], "friend@example.jp")
+        self.assertEqual(str(msg["Subject"]), "Re: 请确认行程")
+        self.assertEqual(msg["In-Reply-To"], "<orig-123@example.jp>")
+        self.assertEqual(msg["References"], "<root-1@example.jp> <orig-123@example.jp>")
+        payload = msg.get_payload(decode=True).decode("utf-8")
+        self.assertIn("没问题，下周三见。", payload)
+        self.assertIn("下周三下午三点见", payload)
+        with self.assertRaises(r.ReplySendError):
+            r.build_reply_message(from_addr="me@qq.com", to_text="bad", subject="s", full_body="b")
+
+    def test_fetch_reply_context_uses_body_peek(self):
+        from mail_guard import reply as r
+        raw = self._raw_with_reply_headers()
+        calls = []
+
+        class Conn:
+            def uid(self, cmd, uid, query):
+                calls.append((cmd, uid, query))
+                return "OK", [(b"1 (UID 5 BODY[] {%d}" % len(raw), raw), b")"]
+
+        class Sess:
+            conn = Conn()
+
+            def _cmd(self, fn, *args):
+                return fn(*args)
+
+        ctx = r.fetch_reply_context(Sess(), "5")
+        self.assertEqual(ctx["to"], "reply-desk@example.jp")
+        self.assertEqual(ctx["subject"], "Re: 请确认行程")
+        self.assertEqual(ctx["message_id"], "<orig-123@example.jp>")
+        self.assertEqual(ctx["delivered_to"], "me@yahoo.co.jp")
+        self.assertIn("下周三下午三点见", ctx["body"])
+        self.assertIn("BODY.PEEK[]", calls[0][2], "读取回复原文必须使用 BODY.PEEK 避免改已读状态")
+
+        class EmptySess:
+            conn = Conn()
+
+            def _cmd(self, fn, *args):
+                return "OK", []
+
+        with self.assertRaises(r.ReplySendError):
+            r.fetch_reply_context(EmptySess(), "5")
+
+    def test_from_address_yahoo_typo_and_login_candidates(self):
+        from mail_guard import reply as r
+        yacc = {"provider": "YahooJP", "username": "lili201126@ahoo.co.jp"}
+        self.assertEqual(r.from_address_for(yacc, "lili201126"), "lili201126@yahoo.co.jp")
+        self.assertEqual(r.from_address_for(yacc, "lili201126", "lili201126@ymail.ne.jp"),
+                         "lili201126@ymail.ne.jp")
+        qacc = {"provider": "QQ", "username": "123@qq.com"}
+        self.assertEqual(r.from_address_for(qacc, "123"), "123@qq.com")
+        ycands = r.smtp_login_candidates(yacc, "lili201126@yahoo.co.jp", "lili201126")
+        self.assertEqual(ycands[0], "lili201126@yahoo.co.jp")
+        self.assertFalse(ycands[0].endswith("@ahoo.co.jp"))
+
+    def test_send_reply_email_retries_candidates_and_reports_auth_failure(self):
+        import smtplib as _smtplib
+        from mail_guard import reply as r
+        msg = r.build_reply_message(from_addr="123@qq.com", to_text="f@example.com",
+                                    subject="Re: hi", full_body="body", orig={})
+        logins, sent, quits = [], [], []
+        state = {"fail_all": False}
+        prev_ssl, prev_smtp = r.smtplib.SMTP_SSL, r.smtplib.SMTP
+
+        class FakeSMTP:
+            def __init__(self, host, port, timeout=None, context=None):
+                self.host, self.port = host, port
+
+            def ehlo(self):
+                pass
+
+            def starttls(self, context=None):
+                pass
+
+            def login(self, user, pw):
+                logins.append((self.host, user, pw))
+                if state["fail_all"] or user.endswith("@ahoo.co.jp"):
+                    raise _smtplib.SMTPAuthenticationError(535, b"bad")
+
+            def send_message(self, m, from_addr=None):
+                sent.append((m, from_addr))
+
+            def quit(self):
+                quits.append(True)
+
+        try:
+            r.smtplib.SMTP_SSL = FakeSMTP
+            r.smtplib.SMTP = FakeSMTP
+            # 第二个候选成功（Gmail username 即完整邮箱；测试 Yahoo 多候选）
+            ymsg = r.build_reply_message(from_addr="lili201126@yahoo.co.jp", to_text="f@example.com",
+                                         subject="Re: y", full_body="hi", orig={})
+            r.send_reply_email({"provider": "YahooJP", "username": "lili201126@ahoo.co.jp",
+                                "auth_code": "pw"}, {"network_timeout": 12}, ymsg,
+                               "lili201126@yahoo.co.jp", "lili201126")
+            self.assertTrue(sent, "候选登录成功后应调用 send_message")
+            self.assertEqual(sent[-1][1], "lili201126@yahoo.co.jp", "信封发件人必须与 From 一致")
+            self.assertTrue(quits, "发送完成后必须退出 SMTP 连接")
+
+            sent.clear()
+            state["fail_all"] = True
+            # QQ 全部候选登录失败 → 中文报错
+            with self.assertRaises(r.ReplySendError) as ctx:
+                r.send_reply_email({"provider": "QQ", "username": "wrong@qq.com", "auth_code": "bad"},
+                                   {"network_timeout": 12}, msg, "123@qq.com")
+            self.assertIn("SMTP 登录被邮箱服务器拒绝", str(ctx.exception))
+        finally:
+            r.smtplib.SMTP_SSL, r.smtplib.SMTP = prev_ssl, prev_smtp
+
+    def test_engine_reply_flow(self):
+        from mail_guard import engine as eng_mod
+        from mail_guard import reply as r
+        tmp = tempfile.mkdtemp(prefix="mg_reply_test_")
+        try:
+            storage = Storage(tmp)
+            acc = storage.add_account({"provider": "QQ", "username": "me@qq.com", "auth_code": "auth"})
+            engine = Engine(storage, lambda *a: None, lambda *a: None, lambda *a: None, lambda d: None)
+            raw = self._raw_with_reply_headers()
+            orig_session = eng_mod.IMAPSession
+            orig_send = r.send_reply_email
+            captured = {}
+
+            class FakeSess:
+                def __init__(self, a, s):
+                    self.account = dict(a)
+                    self.account["_login_user_used"] = "me@qq.com"
+                    self.conn = self
+
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *a):
+                    return False
+
+                def select(self, folder):
+                    captured["folder"] = folder
+                    return 1
+
+                def _cmd(self, fn, *args):
+                    return fn(*args)
+
+                def uid(self, cmd, uid, query):
+                    captured["uid"] = uid
+                    return "OK", [(b"1 (UID 9 BODY[] {%d}" % len(raw), raw), b")"]
+
+            def fake_send(account, settings, msg, from_addr, login_user):
+                captured["msg"] = msg
+                captured["from_addr"] = from_addr
+                captured["login_user"] = login_user
+
+            try:
+                eng_mod.IMAPSession = FakeSess
+                r.send_reply_email = fake_send
+                ctx = engine.fetch_reply_context(acc["id"], "INBOX", "9")
+                self.assertEqual(captured["folder"], "INBOX")
+                self.assertEqual(captured["uid"], "9")
+                self.assertEqual(ctx["to"], "reply-desk@example.jp")
+                self.assertEqual(ctx["login_user"], "me@qq.com")
+                from_addr = engine.send_reply(acc["id"], to_text=ctx["to"], subject=ctx["subject"],
+                                              full_body="好的，周三见。", orig=ctx)
+                self.assertEqual(from_addr, "me@qq.com")
+                self.assertEqual(captured["from_addr"], "me@qq.com")
+                self.assertEqual(str(captured["msg"]["In-Reply-To"]), "<orig-123@example.jp>")
+            finally:
+                eng_mod.IMAPSession = orig_session
+                r.send_reply_email = orig_send
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -13,6 +13,7 @@ from datetime import datetime
 from tkinter import filedialog, messagebox, ttk
 
 from . import config
+from . import reply as reply_mod
 from .classifier import root_domain
 from .engine import Engine
 from .imap_client import IMAPSession
@@ -600,6 +601,8 @@ class App(tk.Tk):
         self.bind("<Delete>", self._on_delete_key)
         self.bind("<Control-a>", self._on_select_all_key)
         self.bind("<Control-A>", self._on_select_all_key)
+        self.bind("<Control-r>", self._on_reply_key)
+        self.bind("<Control-R>", self._on_reply_key)
         self.protocol("WM_DELETE_WINDOW", self.on_close)
 
     def _on_delete_key(self, _=None):
@@ -753,6 +756,11 @@ class App(tk.Tk):
                               fg=fg, bg=bg, hover="#E2E8F0", border=fg, bold=True, font_size=9)
             b.pack(side="left", padx=3)
             self.action_buttons[cat] = b
+        self.btn_reply = RoundedButton(action_frame, "回复邮件", self.on_reply_selected, width=78, height=32,
+                                       fg="#1D4ED8", bg="#DBEAFE", hover="#BFDBFE", border="#93C5FD",
+                                       bold=True, font_size=9)
+        self.btn_reply.pack(side="left", padx=(10, 3))
+        self.btn_reply.set_enabled(False)
         # 删除按钮与全选固定靠右（任何面板、任何窗口宽度都不会被挤出视野）
         self.btn_clear = RoundedButton(toolbar, "删除选中邮件", self.on_delete_selected, width=120, height=32,
                                        fg="white", bg="#DC2626", hover="#B91C1C", border="#DC2626", bold=True, font_size=9)
@@ -1357,6 +1365,8 @@ class App(tk.Tk):
         self.btn_clear.set_enabled(self._can_clear() and len(self.mail_list.checked_indices()) > 0)
         for b in self.action_buttons.values():
             b.set_enabled(has_target)
+        if hasattr(self, "btn_reply"):
+            self.btn_reply.set_enabled(has_sel)
 
     def _on_check_changed(self):
         items = self.mail_list.items
@@ -1375,6 +1385,8 @@ class App(tk.Tk):
         has_target = has_sel or n > 0
         for b in self.action_buttons.values():
             b.set_enabled(has_target)
+        if hasattr(self, "btn_reply"):
+            self.btn_reply.set_enabled(has_sel)
 
     def on_select_all(self):
         self.mail_list.toggle_all(self.var_select_all.get())
@@ -1391,6 +1403,25 @@ class App(tk.Tk):
         self.on_select_all()
         self.status_label.config(text=f"已全选当前面板 {len(self.mail_list.items)} 封邮件")
         return "break"
+
+    def _on_reply_key(self, _event=None):
+        focus = self.focus_get()
+        if isinstance(focus, (tk.Entry, ttk.Entry, tk.Text, ttk.Combobox)):
+            return None
+        if not self._destroyed and self.mail_list.selected >= 0:
+            self.on_reply_selected()
+            return "break"
+        return None
+
+    def on_reply_selected(self):
+        items = self._visible_items()
+        row = self.mail_list.selected
+        if not (0 <= row < len(items)):
+            self.status_label.config(text="请先点击选中一封邮件，再点【回复邮件】")
+            return
+        item = items[row]
+        ReplyDialog(self, self.engine, item, cached_body=self._preview_cache.get(item.key))
+        self.status_label.config(text=f"正在撰写回复：{item.subject}")
 
     def on_row_selected(self, item):
         fg, bg = chip_style(item.provider, item.shade)
@@ -1843,6 +1874,205 @@ class AccountDialog(BaseDialog):
             self.var_username.set("")
             self.var_auth.set("")
             self.refresh()
+
+
+class ReplyDialog(BaseDialog):
+    """纯文本回复窗口：光标停在顶部供输入回复，下方自动附上可编辑的原邮件引用。"""
+
+    PLACEHOLDER = "（正在加载原邮件引用内容…）"
+
+    def __init__(self, parent, engine, item, cached_body: str | None = None):
+        super().__init__(parent, f"回复邮件 - {item.subject}", 780, 660)
+        self.app = parent
+        self.engine = engine
+        self.item = item
+        self.context: dict | None = None
+        self._closed = False
+        self._sending = False
+        # 跨线程回调必须经队列由主线程消费，禁止在后台线程里直接调 Tk after()（非 mainloop 下会阻塞）
+        self._cb_queue: queue.Queue = queue.Queue()
+        self._poll_job = self.after(80, self._poll_callbacks)
+        sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
+        self.geometry(f"780x660+{max(0, (sw - 780) // 2)}+{max(4, (sh - 700) // 2)}")
+        self.minsize(620, 500)
+
+        account = engine.storage.get_account(item.account_id) or {}
+        acc_email = account.get("username") or ""
+        info_frame = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        info_frame.pack(fill="x", padx=16, pady=(14, 8))
+
+        def _row(r, label, widget):
+            tk.Label(info_frame, text=label, bg=CARD, fg=TEXT, font=FONT_B).grid(
+                row=r, column=0, sticky="w", padx=(12, 8), pady=6)
+            widget.grid(row=r, column=1, sticky="ew", padx=(0, 12), pady=6)
+            info_frame.columnconfigure(1, weight=1)
+
+        _row(0, "发件账号", tk.Label(info_frame, text=f"{item.account_label}   <{acc_email}>",
+                                      bg=CARD, fg=MUTED, font=FONT, anchor="w", justify="left"))
+        self.to_var = tk.StringVar(value=item.sender)
+        self.to_entry = tk.Entry(info_frame, textvariable=self.to_var, font=FONT, relief="solid", bd=1)
+        _row(1, "收件人", self.to_entry)
+        self.subject_var = tk.StringVar(value=reply_mod.reply_subject(item.subject))
+        self.subject_entry = tk.Entry(info_frame, textvariable=self.subject_var, font=FONT, relief="solid", bd=1)
+        _row(2, "主题", self.subject_entry)
+
+        hint = tk.Label(self,
+                        text="在顶部空白处输入回复内容（下方引用原文可直接编辑或删减）。回复会从该邮件所属邮箱发出。",
+                        bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9), anchor="w")
+        hint.pack(fill="x", padx=18, pady=(0, 6))
+
+        text_wrap = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
+        text_wrap.pack(fill="both", expand=True, padx=16, pady=(0, 8))
+        self.body_text = tk.Text(text_wrap, wrap="word", bg=CARD, fg=TEXT, font=FONT,
+                                 relief="flat", bd=0, padx=14, pady=10, undo=True)
+        sb = ttk.Scrollbar(text_wrap, orient="vertical", command=self.body_text.yview)
+        self.body_text.configure(yscrollcommand=sb.set)
+        sb.pack(side="right", fill="y")
+        self.body_text.pack(side="left", fill="both", expand=True)
+
+        self.body_text.insert("1.0", "\n\n")
+        self.body_text.mark_set("quote_start", "end-1c")
+        self.body_text.mark_gravity("quote_start", "left")
+        base_orig = {
+            "orig_from": f"{item.sender_name} <{item.sender}>" if item.sender_name else item.sender,
+            "orig_date": item.date_str,
+            "orig_subject": item.subject,
+        }
+        self._base_body = cached_body if cached_body is not None else (item.snippet or "")
+        self._quote_placeholder = cached_body is None
+        initial_quote = reply_mod.format_quote(base_orig, self._base_body) if cached_body is not None else self.PLACEHOLDER
+        self.body_text.insert("quote_start", initial_quote)
+        self.body_text.mark_set("insert", "1.0")
+        self.body_text.focus_set()
+
+        self.status_var = tk.StringVar(value="" if cached_body is not None else "正在从邮箱读取完整原邮件与回复头信息…")
+        tk.Label(self, textvariable=self.status_var, bg=BG, fg="#2563EB",
+                 font=("Microsoft YaHei UI", 9), anchor="w").pack(fill="x", padx=18)
+
+        ops = tk.Frame(self, bg=BG)
+        ops.pack(fill="x", padx=16, pady=(6, 14))
+        self.btn_send = RoundedButton(ops, "发送回复", self.send_reply, width=124, height=36,
+                                      fg="white", bg="#2563EB", hover="#1D4ED8", border="#2563EB",
+                                      bold=True, font_size=10)
+        self.btn_send.pack(side="right", padx=(6, 0))
+        RoundedButton(ops, "取消", self._on_close, width=88, height=36).pack(side="right")
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
+
+        threading.Thread(target=self._load_context, daemon=True).start()
+
+    def _schedule_cb(self, fn):
+        if self._closed:
+            return
+        self._cb_queue.put(fn)
+
+    def _poll_callbacks(self):
+        if self._closed:
+            return
+        try:
+            while True:
+                fn = self._cb_queue.get_nowait()
+                if not self._closed:
+                    fn()
+        except queue.Empty:
+            pass
+        if not self._closed:
+            self._poll_job = self.after(80, self._poll_callbacks)
+
+    def _load_context(self):
+        try:
+            ctx = self.engine.fetch_reply_context(self.item.account_id, self.item.folder, str(self.item.uid))
+        except Exception as exc:
+            err = str(exc)
+            self._schedule_cb(lambda err=err: self._apply_context(None, err))
+            return
+        self._schedule_cb(lambda: self._apply_context(ctx, None))
+
+    def _apply_context(self, ctx: dict | None, error: str | None):
+        if self._closed or not self.winfo_exists():
+            return
+        self._quote_placeholder = False
+        if ctx:
+            self.context = ctx
+            # 用户尚未手动改过收件人时才用 Reply-To 覆盖默认发件人
+            if self.to_var.get().strip() == (self.item.sender or "").strip():
+                self.to_var.set(ctx.get("to") or self.item.sender)
+            quote = reply_mod.format_quote(ctx)
+            self.body_text.delete("quote_start", "end")
+            self.body_text.insert("quote_start", quote)
+            self.status_var.set("已加载原邮件与引用（回复将自动关联原邮件会话）")
+        else:
+            # 读取失败时把占位符换成已有摘要引用，保证仍可正常回复
+            if self._quote_placeholder:
+                self.body_text.delete("quote_start", "end")
+                base_orig = {
+                    "orig_from": f"{self.item.sender_name} <{self.item.sender}>" if self.item.sender_name else self.item.sender,
+                    "orig_date": self.item.date_str,
+                    "orig_subject": self.item.subject,
+                }
+                self.body_text.insert("quote_start", reply_mod.format_quote(base_orig, self._base_body))
+                self._quote_placeholder = False
+            short_err = (error or "").replace("\n", " ")[:120]
+            self.status_var.set(f"未加载完整引用（{short_err}），不影响手动填写后发送")
+
+    def send_reply(self):
+        if self._sending:
+            return
+        to_text = self.to_var.get().strip()
+        if not reply_mod.parse_recipients(to_text):
+            messagebox.showwarning("收件人无效", "请填写正确的收件人邮箱地址（多个地址可用逗号分隔）", parent=self)
+            return
+        full_body = self.body_text.get("1.0", "end-1c")
+        # 如果只删光了正文且引用还是占位符，提示补充内容；正常引用块也算有效正文
+        if not full_body.strip():
+            messagebox.showwarning("正文为空", "请先输入回复内容", parent=self)
+            return
+        subject = self.subject_var.get().strip() or reply_mod.reply_subject(self.item.subject)
+        self._sending = True
+        self.btn_send.set_text("发送中…")
+        self.btn_send.set_enabled(False)
+        self.status_var.set("正在通过邮箱 SMTP 发送回复，请稍候…")
+
+        def _run():
+            try:
+                from_addr = self.engine.send_reply(
+                    self.item.account_id, to_text=to_text, subject=subject,
+                    full_body=full_body, orig=self.context,
+                )
+            except Exception as exc:
+                err = str(exc)
+                self._schedule_cb(lambda err=err: self._send_done(to_text, "", err))
+                return
+            self._schedule_cb(lambda: self._send_done(to_text, from_addr, None))
+
+        threading.Thread(target=_run, daemon=True).start()
+
+    def _send_done(self, to_text: str, from_addr: str, error: str | None):
+        if self._closed or not self.winfo_exists():
+            return
+        self._sending = False
+        if error:
+            self.btn_send.set_text("发送回复")
+            self.btn_send.set_enabled(True)
+            self.status_var.set("发送失败，请检查提示后重试")
+            messagebox.showerror("回复发送失败", error, parent=self)
+            return
+        self.status_var.set(f"已从 {from_addr} 发送成功")
+        try:
+            self.app.status_label.config(text=f"已回复邮件给 {to_text}（发件箱：{from_addr}）")
+        except Exception:
+            pass
+        messagebox.showinfo("回复已发送", f"已从 {from_addr}\n成功发送回复给：\n{to_text}", parent=self)
+        self._on_close()
+
+    def _on_close(self):
+        self._closed = True
+        if self._poll_job is not None:
+            try:
+                self.after_cancel(self._poll_job)
+            except Exception:
+                pass
+            self._poll_job = None
+        self.destroy()
 
 
 class ScopeDialog(BaseDialog):

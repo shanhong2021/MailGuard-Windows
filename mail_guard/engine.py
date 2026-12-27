@@ -15,6 +15,7 @@ from dataclasses import dataclass, asdict
 from typing import Callable
 
 from . import config
+from . import reply as reply_mod
 from .classifier import classify_inbox, domain_matches, root_domain, rule_for
 from .imap_client import IMAPSession, MailInfo, NetworkError
 from .storage import Storage
@@ -727,6 +728,37 @@ class Engine:
         self.progress(1, 1, f"{label} 重连完成")
 
     # ---------- 手动操作 ----------
+    # ---------- 邮件回复（由 UI 后台线程直接调用，不占用 Worker 队列） ----------
+    def fetch_reply_context(self, account_id: str, folder: str, uid: str) -> dict:
+        """只读获取原邮件的 Reply-To、Message-ID、References 与正文引用内容。"""
+        account = self.storage.get_account(account_id)
+        if not account:
+            raise reply_mod.ReplySendError("找不到该邮件所属的邮箱账号")
+        with self._session(account, self._settings()) as session:
+            session.select(folder or "INBOX")
+            ctx = reply_mod.fetch_reply_context(session, str(uid))
+            ctx["login_user"] = session.account.get("_login_user_used", "")
+            return ctx
+
+    def send_reply(self, account_id: str, *, to_text: str, subject: str,
+                   full_body: str, orig: dict | None = None) -> str:
+        """通过账号 SMTP 发送回复，返回发件人地址。失败抛出 ReplySendError。"""
+        account = self.storage.get_account(account_id)
+        if not account:
+            raise reply_mod.ReplySendError("找不到发件账号（可能已被删除）")
+        orig = orig or {}
+        settings = self._settings()
+        login_user = orig.get("login_user") or settings.get("imap_login_user:" + account_id, "") or ""
+        from_addr = reply_mod.from_address_for(
+            account, login_user, orig.get("delivered_to", ""), orig.get("to_header", "")
+        )
+        msg = reply_mod.build_reply_message(
+            from_addr=from_addr, to_text=to_text, subject=subject, full_body=full_body, orig=orig,
+        )
+        reply_mod.send_reply_email(account, settings, msg, from_addr, login_user)
+        self.log("info", self.account_label(account), f"已回复邮件给 {msg['To']}（主题：{msg['Subject']}）")
+        return from_addr
+
     def manual_action(self, item: dict, target_category: str, scope: str = "sender") -> bool:
         """加入某分类：服务器端按发件人（或整个域名）全量搜索并归拢邮件，成功后覆盖全局名单并即时更新面板。
 

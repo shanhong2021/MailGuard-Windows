@@ -164,7 +164,13 @@ class Engine:
         if respect_cooldown and time.time() < self._cooldown_until(account, settings):
             raise _CooldownSkip()
         acc = self._account_for_imap(account)
-        with IMAPSession(acc, settings) as session:
+        session_obj = IMAPSession(acc, settings)
+        try:
+            label = self.account_label(account)
+            session_obj.logger = lambda level, msg, _label=label: self.log(level, _label, msg)
+        except Exception:
+            pass
+        with session_obj as session:
             self._reset_auth_failure(account)
             self._remember_login(acc, session)
             yield session

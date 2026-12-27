@@ -16,6 +16,7 @@ from . import config
 from .classifier import root_domain
 from .engine import Engine
 from .imap_client import IMAPSession
+from .card_style import render_card, CARD_W, CARD_H, PILL_X, PILL_W, BTN_X, BTN_W, DOT_ONLINE
 
 try:
     import qrcode
@@ -87,6 +88,17 @@ def icon_file() -> str:
 def chip_style(provider: str, shade: int) -> tuple[str, str]:
     preset = config.PROVIDERS.get(provider, config.PROVIDERS["QQ"])
     return preset["color"], preset["bg_shades"][shade % len(preset["bg_shades"])]
+
+
+def draw_round(canvas, x1, y1, x2, y2, r, fill, outline="", width=1):
+    r = max(1.0, min(float(r), (x2 - x1) / 2 - 1, (y2 - y1) / 2 - 1))
+    pts = [
+        x1 + r, y1, x1 + r, y1, x2 - r, y1, x2 - r, y1,
+        x2, y1, x2, y1 + r, x2, y1 + r, x2, y2 - r, x2, y2 - r,
+        x2, y2, x2 - r, y2, x2 - r, y2, x1 + r, y2, x1 + r, y2,
+        x1, y2, x1, y2 - r, x1, y2 - r, x1, y1 + r, x1, y1 + r, x1, y1,
+    ]
+    return canvas.create_polygon(pts, smooth=True, splinesteps=18, fill=fill, outline=outline, width=width)
 
 
 class RoundedButton(tk.Canvas):
@@ -365,9 +377,20 @@ class MailListView(tk.Canvas):
         mid = (y0 + y1) / 2
         fg, bg = chip_style(it.provider, it.shade)
         selected = row == self.selected
-        row_bg = "#EAF2FF" if selected else ("#FFFFFF" if row % 2 == 0 else "#FBFCFE")
+        checked = row in self.checked
+        # 勾选（含 Shift 连续勾选/全选）必须整行变色，否则只有小勾看不出已选中
+        if checked and selected:
+            row_bg = "#BFD7FF"
+        elif checked:
+            row_bg = "#D8E7FF"
+        elif selected:
+            row_bg = "#EAF2FF"
+        else:
+            row_bg = "#FFFFFF" if row % 2 == 0 else "#FBFCFE"
         self.create_rectangle((0, y0, w, y1), fill=row_bg, outline="")
-        if selected:
+        if checked:
+            self.create_rectangle((0, y0, 4, y1), fill=PRIMARY if selected else "#3B82F6", outline="")
+        elif selected:
             self.create_rectangle((0, y0, 3, y1), fill=PRIMARY, outline="")
         self.create_line((0, y1, w, y1), fill="#F0F3F8")
         # 自绘复选框，比字体符号更清晰
@@ -640,7 +663,7 @@ class App(tk.Tk):
         tk.Label(strip, text="账号状态", bg="#FAFBFE", fg=MUTED, font=FONT_B).pack(side="left", padx=(20, 10))
         chip_box = tk.Frame(strip, bg="#FAFBFE")
         chip_box.pack(side="left", fill="both", expand=True, padx=(0, 16))
-        self.chip_canvas = tk.Canvas(chip_box, bg="#FAFBFE", height=36, highlightthickness=0)
+        self.chip_canvas = tk.Canvas(chip_box, bg="#FAFBFE", height=42, highlightthickness=0)
         self.chip_canvas.pack(side="top", fill="x")
         chip_scroll = tk.Scrollbar(chip_box, orient="horizontal", command=self.chip_canvas.xview,
                                    width=10, bg="#FAFBFE", troughcolor="#EEF2F8", bd=0, highlightthickness=0)
@@ -686,6 +709,7 @@ class App(tk.Tk):
         self.panel_count = tk.Label(toolbar, text="0 封", bg="#EEF2FF", fg=PRIMARY,
                                     font=("Microsoft YaHei UI", 9, "bold"), padx=8, pady=2)
         self.panel_count.pack(side="left", padx=(0, 8))
+        self.panel_count.bind("<Button-1>", lambda _=None: self._clear_account_filter())
         self.action_buttons: dict[str, RoundedButton] = {}
         action_frame = tk.Frame(toolbar, bg=CARD)
         action_frame.pack(side="left", padx=(6, 0))
@@ -705,6 +729,9 @@ class App(tk.Tk):
                                       command=self.on_select_all, bg=CARD, fg=TEXT, font=FONT,
                                       activebackground=CARD, bd=0, highlightthickness=0)
         self.chk_all.pack(side="right", padx=(4, 6))
+        self.sel_count_label = tk.Label(toolbar, text="", bg=CARD, fg="#1D4ED8",
+                                        font=("Microsoft YaHei UI", 9, "bold"))
+        self.sel_count_label.pack(side="right", padx=(0, 8))
 
         # 邮件列表（上）与 预览/日志（下）：分隔条可上下拖动
         main_pane = tk.PanedWindow(right, orient="vertical", bg=BG,
@@ -847,37 +874,113 @@ class App(tk.Tk):
             tk.Label(self.chip_frame, text="暂无账号 — 请在【账号管理】中添加 QQ / Gmail / Yahoo 日本 / Hotmail 日本邮箱（仅授权码）",
                      bg="#FAFBFE", fg="#94A3B8", font=("Microsoft YaHei UI", 9)).pack(side="left", padx=6)
             return
-        style = ttk.Style(self)
-        style.configure("AccountCombo.TCombobox", font=("Microsoft YaHei UI", 9), padding=(3, 1))
         for provider, accs in groups.items():
             meta = config.PROVIDERS.get(provider, {})
             tag = meta.get("tag", provider)
-            fg = meta.get("color", "#475569")
-            bg = meta.get("bg_shades", ("#EEF2F8",))[shades.get(accs[0]["id"], 0) % 3]
-            box = tk.Frame(self.chip_frame, bg=bg, highlightthickness=1,
-                           highlightbackground=fg, padx=5, pady=2)
-            tk.Label(box, text=tag, bg=fg, fg="white", font=("Microsoft YaHei UI", 8, "bold"),
-                     padx=4).pack(side="left", padx=(0, 5))
+            card = tk.Canvas(self.chip_frame, width=CARD_W, height=CARD_H, bg="#FAFBFE",
+                             highlightthickness=0, bd=0)
             var = tk.StringVar()
-            combo = ttk.Combobox(box, textvariable=var, state="readonly", width=15,
-                                 style="AccountCombo.TCombobox")
-            combo.pack(side="left", padx=(0, 4))
-            dot = tk.Label(box, text="●", bg=bg, fg="#94A3B8", font=("Microsoft YaHei UI", 9))
-            dot.pack(side="left", padx=(0, 4))
-            btn = RoundedButton(box, "重连", lambda p=provider: self.reconnect_provider(p),
-                                width=40, height=22, fg="#475569", bg="#FFFFFF", hover="#F1F5F9",
-                                border="#CBD5E1", radius=6, font_size=8)
-            btn.pack(side="left")
-            self.provider_combos[provider] = {
-                "frame": box, "var": var, "combo": combo, "dot": dot,
-                "btn": btn, "choices": [], "bg": bg, "fg": fg, "tag": tag,
+            info = {
+                "frame": card, "var": var, "combo": {"values": []},
+                "choices": [], "tag": tag, "dot_color": DOT_ONLINE,
+                "active": False, "hover": None, "photo": None,
+                "img_item": None, "render_key": None, "menu": None,
             }
-            combo.bind("<<ComboboxSelected>>", lambda _=None, p=provider: self._on_provider_selected(p))
-            # readonly 下拉框默认会响应滚轮改值，这里改为滚动账号栏，避免误切换筛选
-            combo.bind("<MouseWheel>",
-                       lambda e: (self.chip_canvas.xview_scroll(-1 * (e.delta // 120), "units"), "break")[1])
-            box.pack(side="left", padx=4, pady=4)
+            info["img_item"] = card.create_image(0, 0, anchor="nw")
+            self.provider_combos[provider] = info
+            card.bind("<Button-1>", lambda e, p=provider: self._on_card_click(p, e))
+            card.bind("<Motion>", lambda e, p=provider: self._on_card_motion(p, e))
+            card.bind("<Leave>", lambda e, p=provider: self._on_card_leave(p))
+            card.bind("<MouseWheel>",
+                      lambda e: (self.chip_canvas.xview_scroll(-1 * (e.delta // 120), "units"), "break")[1])
+            card.pack(side="left", padx=(0, 10), pady=1)
         self._refresh_account_bar_states(groups, shades)
+
+    def _redraw_provider_card(self, info: dict, force: bool = False):
+        key = (info["var"].get(), info["dot_color"], info["active"], info["hover"])
+        if not force and key == info.get("render_key"):
+            return
+        info["render_key"] = key
+        pil_img = render_card(info["tag"] if info["tag"] in ("QQ", "Gmail", "YahooJP", "HotmailJP") else "QQ",
+                              key[0], key[1], active=key[2], hover=key[3])
+        photo = ImageTk.PhotoImage(pil_img)
+        info["photo"] = photo
+        info["frame"].itemconfigure(info["img_item"], image=photo)
+
+    def _card_hit_part(self, event) -> str | None:
+        if PILL_X <= event.x <= PILL_X + PILL_W:
+            return "pill"
+        if BTN_X <= event.x <= BTN_X + BTN_W:
+            return "btn"
+        return None
+
+    def _on_card_motion(self, provider: str, event):
+        info = self.provider_combos.get(provider)
+        if not info:
+            return
+        part = self._card_hit_part(event)
+        if part != info.get("hover"):
+            info["hover"] = part
+            self._redraw_provider_card(info)
+        info["frame"].configure(cursor="hand2" if part else "")
+
+    def _on_card_leave(self, provider: str):
+        info = self.provider_combos.get(provider)
+        if not info:
+            return
+        info["hover"] = None
+        info["frame"].configure(cursor="")
+        self._redraw_provider_card(info)
+
+    def _on_card_click(self, provider: str, event):
+        info = self.provider_combos.get(provider)
+        if not info:
+            return
+        part = self._card_hit_part(event)
+        if part == "btn":
+            self.reconnect_provider(provider)
+        elif part == "pill":
+            self._open_provider_menu(provider)
+
+    def _open_provider_menu(self, provider: str):
+        info = self.provider_combos.get(provider)
+        if not info:
+            return
+        if info.get("menu") is not None:
+            try:
+                info["menu"].unpost()
+            except Exception:
+                pass
+        menu = tk.Menu(self, tearoff=0, bg="#FFFFFF", fg="#1F2937", bd=1, relief="solid",
+                       activebackground="#EAF2FF", activeforeground="#1D4ED8",
+                       font=("Microsoft YaHei UI", 9))
+        current_key = self._selected_filter_key(provider)
+        for label, key in info["choices"]:
+            prefix = "✓ " if key == current_key else "    "
+            menu.add_command(label=prefix + label.replace("● ", "").replace("○ ", ""),
+                             command=lambda t=label: self._choose_provider_label(provider, t))
+        info["menu"] = menu
+        x = info["frame"].winfo_rootx() + PILL_X
+        y = info["frame"].winfo_rooty() + CARD_H + 2
+        try:
+            menu.post(x, y)
+        finally:
+            self.after(60000, lambda m=menu: self._forget_card_menu(info, m))
+
+    @staticmethod
+    def _forget_card_menu(info: dict, menu):
+        try:
+            if info.get("menu") is menu:
+                info["menu"] = None
+        except Exception:
+            pass
+
+    def _choose_provider_label(self, provider: str, label: str):
+        info = self.provider_combos.get(provider)
+        if not info:
+            return
+        info["var"].set(label)
+        self._on_provider_selected(provider)
 
     def _refresh_account_bar_states(self, groups: dict[str, list[dict]], shades: dict):
         for provider, info in self.provider_combos.items():
@@ -895,16 +998,16 @@ class App(tk.Tk):
             info["var"].set(choices[idx][0])
             if desired.startswith("provider:"):
                 states = [self._account_state(a) for a in accs if a.get("enabled", True)]
-                color = "#10B981" if states and all(s == "online" for s in states) else (
-                    "#EF4444" if "offline" in states else "#94A3B8")
+                color = "#58B672" if states and all(s == "online" for s in states) else (
+                    "#EF4444" if "offline" in states else "#9AA4B2")
             else:
                 acc = next((a for a in accs if a["id"] == desired), None)
-                color = self._state_color(self._account_state(acc)) if acc else "#94A3B8"
-            info["dot"].config(fg=color)
-            active = self.account_filter is not None and (
+                st = self._state_color(self._account_state(acc)) if acc else "#94A3B8"
+                color = "#58B672" if st == "#10B981" else st
+            info["dot_color"] = color
+            info["active"] = self.account_filter is not None and (
                 self.account_filter == "provider:" + provider or self.account_filter in keys[1:])
-            info["frame"].config(highlightthickness=2 if active else 1,
-                                 highlightbackground=PRIMARY if active else info["fg"])
+            self._redraw_provider_card(info)
 
     def _make_filter_chip(self, text, account_id):
         active = self.account_filter == account_id
@@ -940,6 +1043,13 @@ class App(tk.Tk):
             self.worker.submit(("scan_account", key))
         self.refresh_account_bar()
         self._render_table()
+
+    def _clear_account_filter(self):
+        if not self.account_filter:
+            return
+        self.account_filter = None
+        self.refresh_account_bar()
+        self._render_table(keep_selection=True)
 
     def set_account_filter(self, account_id):
         self.account_filter = None if account_id == self.account_filter else account_id
@@ -988,13 +1098,11 @@ class App(tk.Tk):
     def _apply_panels(self, data):
         for p in config.PANELS:
             self.current_items[p] = data.get(p, [])
-        for p in config.PANELS:
-            label = config.PANEL_TITLES[p]
-            self.nav_buttons[p].set_text(f"{label}    {len(self.current_items[p])}")
         self._render_table(keep_selection=True)
 
-    def _visible_items(self):
-        items = self.current_items.get(self.current_panel, [])
+    def _items_for(self, panel: str):
+        """按当前选中的账号范围返回某个面板的邮件：选了单个账号时各面板只显示该账号自己的邮件。"""
+        items = self.current_items.get(panel, [])
         if self.account_filter:
             if self.account_filter.startswith("provider:"):
                 provider = self.account_filter.split(":", 1)[1]
@@ -1002,12 +1110,32 @@ class App(tk.Tk):
             return [it for it in items if it.account_id == self.account_filter]
         return items
 
+    def _visible_items(self):
+        return self._items_for(self.current_panel)
+
+    def _scope_label(self) -> str:
+        key = self.account_filter
+        if not key:
+            return "全部账号"
+        if key.startswith("provider:"):
+            provider = key.split(":", 1)[1]
+            tag = config.PROVIDERS.get(provider, {}).get("tag", provider)
+            return f"全部 {tag} 账号"
+        acc = next((a for a in self.active_accounts if a["id"] == key), None)
+        return self.engine.account_label(acc) if acc else "所选账号"
+
+    def _update_nav_counts(self):
+        for p in config.PANELS:
+            label = config.PANEL_TITLES[p]
+            self.nav_buttons[p].set_text(f"{label}    {len(self._items_for(p))}")
+
     def _empty_hint(self, visible_items: list) -> str:
         if visible_items:
             return ""
-        if self.account_filter and any(self.current_items.values()):
-            return ("当前筛选条件下没有邮件\n"
-                    "点顶部【全部账号】或下拉框中的「全部 XX」可查看其它邮箱")
+        if self.account_filter:
+            scope = self._scope_label()
+            return (f"{scope} 在本面板暂无邮件\n"
+                    "当前按账号独立显示，点上方琥珀色数量提示或【全部账号】可查看其它账号")
         hints = {
             config.PANEL_CODE: "码箱暂无验证码邮件\n自动识别到验证码后会立刻出现在这里（不会自动删除）",
             config.PANEL_WHITE: ("白箱暂无邮件\n"
@@ -1023,7 +1151,13 @@ class App(tk.Tk):
 
     def _render_table(self, keep_selection: bool = False):
         items = self._visible_items()
-        self.panel_count.config(text=f"{len(items)} 封")
+        self._update_nav_counts()
+        if self.account_filter:
+            # 选中某个账号/某类邮箱后各面板独立计数；琥珀色徽标仅显示该范围数量（点此恢复全部账号）
+            self.panel_count.config(text=f"{len(items)} 封 · 仅 {self._scope_label()}（点此看全部）",
+                                    bg="#FEF3C7", fg="#B45309", cursor="hand2")
+        else:
+            self.panel_count.config(text=f"{len(items)} 封", bg="#EEF2FF", fg=PRIMARY, cursor="")
         self.mail_list.empty_hint = self._empty_hint(items)
         prev_item = None
         if keep_selection and 0 <= self.mail_list.selected < len(self.mail_list.items):
@@ -1043,15 +1177,30 @@ class App(tk.Tk):
 
     def _refresh_buttons(self):
         has_sel = self.mail_list.selected >= 0
+        # 勾选了邮件（复选框）也算操作对象：加入白/黑/码按钮必须亮起，不能只在“选中某一行”时才可用
+        has_target = has_sel or bool(self.mail_list.checked)
         # 后台同步期间也允许人工分类：Worker 为单线程队列，点击后排队串行执行，不会冲突
         self.btn_clear.set_enabled(self._can_clear() and len(self.mail_list.checked_indices()) > 0)
         for b in self.action_buttons.values():
-            b.set_enabled(has_sel)
+            b.set_enabled(has_target)
 
     def _on_check_changed(self):
         items = self.mail_list.items
-        self.var_select_all.set(bool(items) and len(self.mail_list.checked) >= len(items))
-        self.btn_clear.set_enabled(self._can_clear() and len(self.mail_list.checked_indices()) > 0)
+        n = len(self.mail_list.checked_indices())
+        self.var_select_all.set(bool(items) and n >= len(items))
+        if hasattr(self, "sel_count_label"):
+            if n == 0:
+                text = ""
+            elif n >= len(items):
+                text = f"已全选 {len(items)} 封"
+            else:
+                text = f"已选 {n} / {len(items)} 封"
+            self.sel_count_label.config(text=text)
+        self.btn_clear.set_enabled(self._can_clear() and n > 0)
+        has_sel = self.mail_list.selected >= 0
+        has_target = has_sel or n > 0
+        for b in self.action_buttons.values():
+            b.set_enabled(has_target)
 
     def on_select_all(self):
         self.mail_list.toggle_all(self.var_select_all.get())
@@ -1122,25 +1271,56 @@ class App(tk.Tk):
         self.preview.insert(start, "\n" + body, "body")
         self.preview.config(state="disabled")
 
-    def on_manual_action(self, category):
+    def _manual_targets(self) -> list:
+        """加入名单的操作对象：有勾选则批量作用于所有勾选邮件，否则作用于当前选中的一封。"""
         items = self._visible_items()
+        checked = [items[i] for i in self.mail_list.checked_indices() if 0 <= i < len(items)]
+        if checked:
+            return checked
         row = self.mail_list.selected
-        if row < 0 or row >= len(items):
+        if 0 <= row < len(items):
+            return [items[row]]
+        return []
+
+    def on_manual_action(self, category):
+        targets = self._manual_targets()
+        if not targets:
+            self.status_label.config(text="请先勾选要加入的邮件，或点击选中其中一封")
             return
-        it = items[row]
+        unique: dict[str, object] = {}
+        for it in targets:
+            unique.setdefault(it.sender, it)
+        senders = list(unique)
         # 弹窗选择生效范围（仅此地址 / 整个域名），并出现在最前，避免被遮挡看起来像“点了没反应”
         self.lift()
         self.focus_force()
-        dlg = ScopeDialog(self, it.sender, category)
+        dlg = ScopeDialog(self, senders[0] if len(senders) == 1 else senders, category)
         self.wait_window(dlg)
         scope = dlg.result
         if scope not in ("sender", "domain"):
             return
-        domain = it.sender.rsplit("@", 1)[-1]
-        scope_text = f"整域 @{domain}（含子域名）" if scope == "domain" else it.sender
+        # 整域模式跳过公共邮箱（gmail.com 等），这些地址只按具体发件地址处理，避免误伤所有发信人
+        plans: list[tuple[str, object, str]] = []
+        for sender, it in unique.items():
+            use_scope = scope
+            if scope == "domain" and root_domain(sender).lower() in config.FREE_MAIL_DOMAINS:
+                use_scope = "sender"
+            plans.append((sender, it, use_scope))
+        if len(plans) == 1 and scope == "sender":
+            scope_text = senders[0]
+        elif scope == "sender":
+            scope_text = f"{len(plans)} 个发件地址"
+        else:
+            domains = sorted({root_domain(s) for s, _, sc in plans if sc == "domain"})
+            scope_text = "整域 " + "、".join("@" + d for d in domains) if domains else ""
+            sender_only = sum(1 for _, _, sc in plans if sc == "sender")
+            if sender_only:
+                extra = f"（另有 {sender_only} 个公共邮箱地址按单地址处理）"
+                scope_text = (scope_text + extra) if scope_text else f"{sender_only} 个公共邮箱地址按单地址处理"
         self.append_log("info", "系统", f"已提交【加入{config.CATEGORY_SHORT[category]}】｜{scope_text}，将优先执行")
         self.status_label.config(text=f"正在执行：加入{config.CATEGORY_SHORT[category]} …")
-        self.worker.submit(("manual", it.to_dict(), category, scope))
+        for _sender, it, use_scope in plans:
+            self.worker.submit(("manual", it.to_dict(), category, use_scope))
 
     def on_delete_selected(self):
         if not self._can_clear():
@@ -1496,40 +1676,68 @@ class ScopeDialog(BaseDialog):
 
     def __init__(self, parent, sender, category):
         cat_name = config.CATEGORY_NAMES.get(category, category)
-        super().__init__(parent, f"加入{cat_name}", 620, 400)
+        raw = list(sender) if isinstance(sender, (list, tuple, set)) else [sender]
+        self.senders = sorted({(s or "").strip() for s in raw if (s or "").strip()})
+        self.multi = len(self.senders) > 1
+        title = f"把选中的 {len(self.senders)} 位发件人加入{cat_name}" if self.multi else f"加入{cat_name}"
+        super().__init__(parent, title, 620, 400)
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         self.geometry(f"620x400+{max(0, (sw - 620) // 2)}+{max(4, (sh - 460) // 2)}")
         self.result: str | None = None
-        self.sender = (sender or "").strip()
+        self.sender = self.senders[0] if self.senders else ""
         # 整域按品牌根域名生效（ae-x@newarrival.aliexpress.com → aliexpress.com）
-        self.domain = root_domain(self.sender) if "@" in self.sender else ""
+        self.domain = root_domain(self.sender) if (not self.multi and "@" in self.sender) else ""
+        domains = sorted({root_domain(s) for s in self.senders if "@" in s})
+        self.free_domains = [d for d in domains if d.lower() in config.FREE_MAIL_DOMAINS]
+        brand_domains = [d for d in domains if d.lower() not in config.FREE_MAIL_DOMAINS]
         dest = {
             config.CAT_WHITE: "留在收件箱（白箱）",
             config.CAT_GREY: "进入灰箱",
             config.CAT_BLACK: "自动移入原生垃圾箱",
             config.CAT_CODE: "自动移入验证码箱",
         }.get(category, "进入目标分类")
-        tk.Label(self, text=f"把 {self.sender} 加入【{cat_name}】", bg=BG, fg="#111827",
+        if self.multi:
+            preview = "、".join(self.senders[:3]) + (" 等" if len(self.senders) > 3 else "")
+            head = f"已勾选 {len(self.senders)} 位发件人（{preview}）加入【{cat_name}】"
+            sub = f"现有同发件人邮件会一并归拢，以后新邮件{dest}。请选择生效范围："
+        else:
+            head = f"把 {self.sender} 加入【{cat_name}】"
+            sub = f"现有同发件人邮件会一并归拢，以后新邮件{dest}。请选择生效范围："
+        tk.Label(self, text=head, bg=BG, fg="#111827",
                  font=("Microsoft YaHei UI", 12, "bold")).pack(anchor="w", padx=20, pady=(16, 2))
-        tk.Label(self, text=f"现有同发件人邮件会一并归拢，以后新邮件{dest}。请选择生效范围：",
-                 bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=20)
+        tk.Label(self, text=sub, bg=BG, fg=MUTED, font=("Microsoft YaHei UI", 9)).pack(anchor="w", padx=20)
 
         box = tk.Frame(self, bg=CARD, highlightthickness=1, highlightbackground=BORDER)
         box.pack(fill="both", expand=True, padx=20, pady=(10, 6))
 
         row1 = tk.Frame(box, bg=CARD)
         row1.pack(fill="x", padx=14, pady=(12, 0))
-        RoundedButton(row1, f"整个域名  @{self.domain}（品牌级，含所有子域名）", lambda: self._choose("domain"),
-                      width=320, height=34, fg="white", bg=PRIMARY, hover="#1D4ED8", border=PRIMARY,
-                      bold=True, font_size=9).pack(side="left")
-        tk.Label(row1, text="  推荐", bg=CARD, fg="#DC2626",
-                 font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        if self.multi:
+            dom_label = f"各自整个域名（{len(brand_domains)} 个品牌域名，含子域名）"
+            if not brand_domains:
+                dom_label = "所选都是公共邮箱，无可按整域处理的品牌域名"
+        else:
+            dom_label = f"整个域名  @{self.domain}（品牌级，含所有子域名）"
+        dom_btn = RoundedButton(row1, dom_label, lambda: self._choose("domain"),
+                                width=340, height=34, fg="white", bg=PRIMARY, hover="#1D4ED8", border=PRIMARY,
+                                bold=True, font_size=9)
+        dom_btn.pack(side="left")
+        if brand_domains:
+            tk.Label(row1, text="  推荐", bg=CARD, fg="#DC2626",
+                     font=("Microsoft YaHei UI", 9, "bold")).pack(side="left")
+        else:
+            dom_btn.set_enabled(False)
         tk.Label(box, text="适合 Temu / AliExpress / Alibaba / Pinterest 这类会用几十个不同地址、\n"
                            "不同子域名群发的商家：以后换任何新地址、新子域名都自动生效。",
                  bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left", anchor="w").pack(
             fill="x", padx=14, pady=(4, 8))
 
-        if self.domain.lower() in config.FREE_MAIL_DOMAINS:
+        if self.multi and self.free_domains:
+            shown = "、".join("@" + d for d in self.free_domains[:4])
+            tk.Label(box, text=f"⚠ 其中含公共邮箱域名（{shown}）：整域会误伤所有用该邮箱的人，这些地址将只按具体发件地址处理。",
+                     bg="#FEF2F2", fg="#B91C1C", font=("Microsoft YaHei UI", 9), justify="left", anchor="w",
+                     wraplength=540).pack(fill="x", padx=14, pady=(0, 8))
+        elif not self.multi and self.domain.lower() in config.FREE_MAIL_DOMAINS:
             tk.Label(box, text=f"⚠ @{self.domain} 是公共邮箱域名：整域加入会把所有用该邮箱发信的人一起处理，请谨慎选择。",
                      bg="#FEF2F2", fg="#B91C1C", font=("Microsoft YaHei UI", 9), justify="left", anchor="w",
                      wraplength=540).pack(fill="x", padx=14, pady=(0, 8))
@@ -1538,10 +1746,11 @@ class ScopeDialog(BaseDialog):
 
         row2 = tk.Frame(box, bg=CARD)
         row2.pack(fill="x", padx=14, pady=(10, 0))
-        RoundedButton(row2, "仅这一个发件地址", lambda: self._choose("sender"), width=200, height=32,
+        sender_label = f"仅这 {len(self.senders)} 个发件地址" if self.multi else "仅这一个发件地址"
+        RoundedButton(row2, sender_label, lambda: self._choose("sender"), width=220, height=32,
                       fg=TEXT, bg="#F1F5F9", hover="#E2E8F0", border="#CBD5E1", bold=False,
                       font_size=9).pack(side="left")
-        tk.Label(box, text="只处理上面这个地址；同一品牌从其它地址/子域名发来的邮件以后仍会按默认规则进灰箱。",
+        tk.Label(box, text="只处理上面这些具体地址；同一品牌从其它地址/子域名发来的邮件以后仍会按默认规则进灰箱。",
                  bg=CARD, fg=MUTED, font=("Microsoft YaHei UI", 9), justify="left", anchor="w").pack(
             fill="x", padx=14, pady=(4, 10))
 

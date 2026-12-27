@@ -1059,5 +1059,63 @@ class TestAuthBackoff(unittest.TestCase):
         self.assertIn("重连", warns[-1])
 
 
+class TestFolderSubscribe(unittest.TestCase):
+    """新建文件夹后所有邮箱统一 SUBSCRIBE；订阅失败只警告不中断。"""
+
+    class _FakeConn:
+        def __init__(self, create_status="OK", sub_status="OK", sub_exc=None):
+            self.create_status = create_status
+            self.sub_status = sub_status
+            self.sub_exc = sub_exc
+            self.created = []
+            self.subs = []
+
+        def create(self, mbox):
+            self.created.append(mbox)
+            return self.create_status, [b"OK"]
+
+        def subscribe(self, mbox):
+            self.subs.append(mbox)
+            if self.sub_exc is not None:
+                raise self.sub_exc
+            return self.sub_status, [b"OK"]
+
+    def _session(self, provider: str, conn):
+        from mail_guard.imap_client import IMAPSession
+        sess = IMAPSession({"provider": provider}, {"max_retries": 0})
+        sess.conn = conn
+        warnings = []
+        sess.logger = lambda level, msg: warnings.append((level, msg)) if level == "warn" else None
+        return sess, warnings
+
+    def test_all_providers_subscribe_after_create(self):
+        for provider in ("QQ", "Gmail", "YahooJP"):
+            with self.subTest(provider=provider):
+                conn = self._FakeConn()
+                sess, warnings = self._session(provider, conn)
+                raw = sess.ensure_folder("验证码箱")
+                self.assertTrue(conn.created, f"{provider} 未执行 CREATE")
+                self.assertEqual(conn.subs, [sess._qfolder(raw)], f"{provider} 未执行 SUBSCRIBE")
+                self.assertEqual(warnings, [])
+
+    def test_subscribe_exception_only_warns(self):
+        conn = self._FakeConn(sub_exc=RuntimeError("SUBSCRIBE connection reset"))
+        sess, warnings = self._session("Gmail", conn)
+        raw = sess.ensure_folder("灰箱")  # 不应抛出异常
+        self.assertTrue(raw)
+        self.assertEqual(len(warnings), 1)
+        self.assertIn("订阅文件夹", warnings[0][1])
+
+    def test_subscribe_rejected_only_warns_and_existing_folder_also_tolerates(self):
+        conn = self._FakeConn(sub_status="NO")
+        sess, warnings = self._session("YahooJP", conn)
+        raw = sess.ensure_folder("验证码箱")
+        self.assertTrue(raw)
+        self.assertTrue(warnings)
+        # 已存在的文件夹再次 ensure 也不因 SUBSCRIBE 失败而中断
+        sess.ensure_folder("验证码箱")
+        self.assertTrue(warnings)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

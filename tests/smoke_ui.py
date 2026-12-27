@@ -98,12 +98,17 @@ def main():
         ml = app.mail_list
         ml.apply_click(0, True)
         assert ml.checked == {0} and ml._anchor == 0, "单击复选框未记住锚点"
+        # 只勾选复选框（没点中整行）时，上方「加入白/黑/码」按钮也必须亮起可点
+        assert ml.selected == -1, "此断言假设只点了复选框"
+        assert all(b._enabled for b in app.action_buttons.values()), "只勾选邮件时加入按钮仍灰色"
         ml.apply_click(4, True, shift=True)
         assert ml.checked == {0, 1, 2, 3, 4}, f"Shift 点击未连续勾选：{ml.checked}"
         assert app.var_select_all.get() and app.btn_clear._enabled, "全选后全选框/删除按钮未联动"
+        assert [it.uid for it in app._manual_targets()] == ["1", "2", "3", "4", "5"], "批量加入未取勾选的邮件"
         ml.apply_click(2, True, shift=True)
         assert ml.checked == {3, 4}, f"已勾选行 Shift 点击应整段取消：{ml.checked}"
         assert not app.var_select_all.get(), "部分勾选时全选框未取消"
+        assert all(b._enabled for b in app.action_buttons.values()), "部分勾选时加入按钮不应变灰"
         # 点击行本身选中后，Shift 点击其它行也能连续勾选（无需点复选框列）
         ml.apply_click(1, False)
         assert ml.selected == 1 and ml._anchor == 1
@@ -118,9 +123,13 @@ def main():
         # 焦点在输入框时 Ctrl+A 不拦截，保留文本框自身的全选
         ent = tk.Entry(app)
         ent.pack()
-        ent.focus_set()
         app.update()
-        assert app._on_select_all_key() is None, "输入框内的 Ctrl+A 被劫持"
+        # 无交互桌面会话里 Tk 焦点可能不在应用窗口上，这里固定焦点归属再验证不劫持 Ctrl+A
+        app.focus_get = lambda: ent
+        try:
+            assert app._on_select_all_key() is None, "输入框内的 Ctrl+A 被劫持"
+        finally:
+            del app.focus_get
         ent.destroy()
         app.withdraw()
 
@@ -174,6 +183,14 @@ def main():
         app._on_provider_selected("Gmail")
         assert app.account_filter == gmail_acc["id"], "下拉框选择账号未切换筛选"
         assert [i.account_id for i in app._visible_items()] == [gmail_acc["id"]]
+        # 账号独立显示：选中某个账号后，侧栏各面板数量、面板徽标与列表都只统计该账号自己的邮件
+        cnt_text = app.panel_count.cget("text")
+        assert "1 封" in cnt_text and "仅" in cnt_text, f"筛选账号后数量未独立显示：{cnt_text}"
+        assert app.nav_buttons[config.PANEL_WHITE]._text.endswith("1"), "侧栏白箱数量混入了其它账号"
+        app._clear_account_filter()
+        assert app.account_filter is None and len(app.mail_list.items) == 2, "点击数量提示未恢复全部账号"
+        assert app.panel_count.cget("text") == "2 封", app.panel_count.cget("text")
+        assert app.nav_buttons[config.PANEL_WHITE]._text.endswith("2"), "全部账号时白箱数量应为 2"
         # 选择「全部 QQ」按服务商筛选
         qq_combo = app.provider_combos["QQ"]
         all_qq = next(t for t, k in qq_combo["choices"] if k == "provider:QQ")
@@ -181,6 +198,22 @@ def main():
         app._on_provider_selected("QQ")
         assert app.account_filter == "provider:QQ", "下拉框按服务商筛选失败"
         assert [i.provider for i in app._visible_items()] == ["QQ"]
+        # 高清自绘卡片：图像已生成，胶囊/重连区域命中判定与点选回调正确
+        import types as _types
+        from mail_guard.card_style import BTN_X, PILL_X
+        qq_info = app.provider_combos["QQ"]
+        assert qq_info["photo"] is not None, "卡片高清图未生成"
+        assert app._card_hit_part(_types.SimpleNamespace(x=PILL_X + 10)) == "pill"
+        assert app._card_hit_part(_types.SimpleNamespace(x=BTN_X + 5)) == "btn"
+        assert app._card_hit_part(_types.SimpleNamespace(x=2)) is None
+        app._on_card_motion("QQ", _types.SimpleNamespace(x=PILL_X + 10))
+        assert qq_info["hover"] == "pill" and qq_info["render_key"][3] == "pill"
+        app._on_card_leave("QQ")
+        assert qq_info["hover"] is None
+        app._choose_provider_label("Gmail", next(t for t, k in app.provider_combos["Gmail"]["choices"]
+                                                 if k == gmail_acc["id"]))
+        assert app.account_filter == gmail_acc["id"], "自绘卡片下拉回调未生效"
+        assert app.nav_buttons[config.PANEL_WHITE]._text.endswith("1"), "按 QQ 筛选后白箱数量混入了 Gmail"
         # 点「全部账号」恢复
         app.set_account_filter(None)
         assert app.account_filter is None and len(app._visible_items()) == 2
@@ -197,6 +230,13 @@ def main():
         sd3 = ScopeDialog(app, "a@example.com", config.CAT_GREY)
         sd3._choose(None)
         assert sd3.result is None
+        # 批量勾选多个不同发件人：弹窗按列表展示，公共邮箱域名单独识别（整域时降级为单地址）
+        sd4 = ScopeDialog(app, ["a@brand-a.com", "b@sub.brand-b.com", "c@gmail.com"], config.CAT_BLACK)
+        assert sd4.multi and len(sd4.senders) == 3
+        assert sd4.free_domains == ["gmail.com"], sd4.free_domains
+        assert sd4.domain == "" and sd4.sender == "a@brand-a.com"
+        sd4._choose("domain")
+        assert sd4.result == "domain"
         app.on_close()
 
         # 后台任务优先级：人工加入/删除必须排在自动同步前，且定时刷新不堆积

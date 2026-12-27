@@ -350,6 +350,7 @@ class IMAPSession:
         self.max_retries = int(settings.get("max_retries", 2)) + 1
         self.conn: imaplib.IMAP4_SSL | None = None
         self.folders: dict[str, str] = {}  # 解码名 -> 原始名
+        self.logger = None  # 可选回调 (level, message)，由 engine 注入到运行日志
 
     def __enter__(self) -> "IMAPSession":
         self.connect()
@@ -454,8 +455,36 @@ class IMAPSession:
         self.folders = mapping
         return mapping
 
+    def subscribe_folder(self, raw: str, display_name: str = "") -> bool:
+        """执行 IMAP SUBSCRIBE 订阅文件夹。
+
+        任何异常或服务器拒绝（NO/BAD）只记警告日志并返回 False，绝不抛出、不中断主流程。
+        """
+        label = display_name or raw
+        try:
+            if self.conn is None:
+                raise NetworkError("IMAP 未连接")
+            # 直接执行一次（不走网络重试），避免某些服务器拒绝 SUBSCRIBE 时白白等待
+            status, _ = self.conn.subscribe(self._qfolder(raw))
+            if str(status).upper() != "OK":
+                self._warn(f"订阅文件夹【{label}】未成功（服务器返回 {status}），不影响后续读写与分类")
+                return False
+            return True
+        except Exception as exc:
+            self._warn(f"订阅文件夹【{label}】时出现异常：{exc}（已忽略，不影响后续邮件操作）")
+            return False
+
+    def _warn(self, message: str) -> None:
+        logger = self.logger
+        if callable(logger):
+            try:
+                logger("warn", message)
+            except Exception:
+                pass
+
     def ensure_folder(self, name: str) -> str:
         if name in self.folders:
+            self.subscribe_folder(self.folders[name], name)
             return self.folders[name]
         raw = encode_mutf7(name)
         status, _ = self._cmd(self.conn.create, self._qfolder(raw))
@@ -463,9 +492,12 @@ class IMAPSession:
             # 某些服务器创建后需刷新列表才能识别
             self.refresh_folders()
             if name in self.folders:
+                self.subscribe_folder(self.folders[name], name)
                 return self.folders[name]
             raise NetworkError(f"创建文件夹【{name}】失败：{status}")
         self.folders[name] = raw
+        # QQ 创建后通常自动订阅，Gmail 与日本 Yahoo 不会；所有邮箱统一显式 SUBSCRIBE（失败仅警告）
+        self.subscribe_folder(raw, name)
         return raw
 
     def find_junk_folder(self) -> str | None:

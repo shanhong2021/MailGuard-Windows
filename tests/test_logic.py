@@ -1214,6 +1214,33 @@ class TestCustomFolders(unittest.TestCase):
         finally:
             eng_mod.IMAPSession = orig
 
+    def test_custom_folders_recorded_per_account_and_persisted(self):
+        eng_mod, orig, ysess, gsess = self._make_sessions()
+        ysess.folders["房产中介"] = encode_mutf7("房产中介")
+        gsess.folders.pop("房产中介", None)
+        gid = self.s.get_accounts()[1]["id"]
+        try:
+            self.engine.list_custom_folders()
+            yf = self.engine.custom_folders_by_acc[self.acc["id"]]
+            gf = self.engine.custom_folders_by_acc[gid]
+            self.assertIn("房产中介", yf)
+            self.assertIn("朋友", yf)
+            self.assertNotIn("工作", yf, "雅虎的文件夹列表混入了谷歌专属的「工作」")
+            self.assertIn("工作", gf)
+            self.assertIn("朋友", gf)
+            self.assertNotIn("房产中介", gf, "谷歌的文件夹列表混入了雅虎专属的「房产中介」")
+            # 磁盘缓存可跨实例恢复
+            eng2 = Engine(self.s, lambda *a: None, lambda *a: None, lambda *a: None, lambda d: None)
+            self.assertEqual(eng2.custom_folders_by_acc[self.acc["id"]], sorted(yf))
+            # 某次列表获取失败的账号保留其上次文件夹列表，不被清空
+            eng_mod.IMAPSession = lambda a, s: (_ for _ in ()).throw(NetworkError("yahoo down")) \
+                if a["provider"] == "YahooJP" else gsess
+            self.engine.list_custom_folders()
+            self.assertEqual(self.engine.custom_folders_by_acc[self.acc["id"]], sorted(yf))
+            self.assertIn("folders_map", [k for k, _ in self.extra])
+        finally:
+            eng_mod.IMAPSession = orig
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

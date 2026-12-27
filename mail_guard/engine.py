@@ -68,6 +68,8 @@ class Engine:
         # 可选扩展回调：自定义文件夹列表 / 自定义文件夹邮件列表（UI 注入，避免改动构造函数签名）
         self.on_extra: Callable[[str, object], None] | None = None
         self._custom_items: dict[str, list[MailItem]] = {}
+        self._folder_map_path = os.path.join(storage.dir, "custom_folders_cache.json")
+        self.custom_folders_by_acc: dict[str, list[str]] = self._load_folder_map_cache()
         self._last_panels: dict[str, list[MailItem]] = {}
         self._auth_cooldown: dict[str, float] = {}
         self._auth_fails: dict[str, int] = {}
@@ -459,6 +461,7 @@ class Engine:
                 prev_by_acc.setdefault(m.account_id, {}).setdefault(p, []).append(m)
         keep_accs: set[str] = set()
         folder_set: set[str] = set()
+        folder_by_acc: dict[str, list[str]] = {}
 
         def merged() -> dict[str, list[MailItem]]:
             out = {p: list(v) for p, v in result.items()}
@@ -483,9 +486,10 @@ class Engine:
                     junk_raw = session.find_junk_folder()
                     if not junk_raw:
                         self.log("warn", label, "未找到原生垃圾箱，垃圾箱面板将跳过此账号")
-                    for fname in session.folders:
-                        if self._is_custom_folder_name(session, fname):
-                            folder_set.add(fname)
+                    acc_cf = [n for n in session.folders if self._is_custom_folder_name(session, n)]
+                    folder_by_acc[acc_id] = acc_cf
+                    for fname in acc_cf:
+                        folder_set.add(fname)
 
                     def fetch_folder(display_name: str, panel: str, white_only: bool = False):
                         if session.select(display_name) < 1:
@@ -555,11 +559,44 @@ class Engine:
         final = merged()
         self._emit_panels(final)
         self._save_panels_cache(force=True)
+        self._record_account_folders(folder_by_acc)
         if folder_set:
             self._emit_extra("folders", sorted(folder_set))
         return final
 
     # ---------- 自定义文件夹浏览（查看被分到「朋友」等邮箱自带文件夹里的邮件） ----------
+    def _load_folder_map_cache(self) -> dict[str, list[str]]:
+        try:
+            with open(self._folder_map_path, "r", encoding="utf-8") as f:
+                raw = json.load(f)
+            if isinstance(raw, dict):
+                return {str(k): [str(x) for x in v] for k, v in raw.items() if isinstance(v, list)}
+        except (OSError, ValueError):
+            pass
+        return {}
+
+    def _save_folder_map_cache(self) -> None:
+        try:
+            tmp = self._folder_map_path + ".tmp"
+            with open(tmp, "w", encoding="utf-8") as f:
+                json.dump(self.custom_folders_by_acc, f, ensure_ascii=False)
+            os.replace(tmp, self._folder_map_path)
+        except OSError:
+            pass
+
+    def folder_map_snapshot(self) -> dict[str, list[str]]:
+        return {k: sorted(set(v)) for k, v in self.custom_folders_by_acc.items()}
+
+    def _record_account_folders(self, fresh_by_acc: dict[str, list[str]]) -> None:
+        """更新已成功读取到文件夹列表的账号记录；本次未读到的账号保留上次结果，并剔除已删除账号。"""
+        valid_ids = {a["id"] for a in self.storage.get_accounts()}
+        merged = {aid: list(v) for aid, v in self.custom_folders_by_acc.items() if aid in valid_ids}
+        for aid, names in fresh_by_acc.items():
+            merged[aid] = sorted(set(names))
+        self.custom_folders_by_acc = merged
+        self._save_folder_map_cache()
+        self._emit_extra("folders_map", self.folder_map_snapshot())
+
     def _emit_extra(self, kind: str, payload) -> None:
         if self.on_extra:
             try:
@@ -585,22 +622,23 @@ class Engine:
 
     def list_custom_folders(self) -> list[str]:
         settings = self._settings()
-        names: set[str] = set()
+        fresh_by_acc: dict[str, list[str]] = {}
         for account in self.enabled_accounts():
+            acc_id = account["id"]
             label = self.account_label(account)
             try:
                 with self._session(account, settings) as session:
-                    self.status(account["id"], "online")
-                    for fname in session.folders:
-                        if self._is_custom_folder_name(session, fname):
-                            names.add(fname)
+                    self.status(acc_id, "online")
+                    fresh_by_acc[acc_id] = [n for n in session.folders
+                                            if self._is_custom_folder_name(session, n)]
             except _CooldownSkip:
                 continue
             except Exception as exc:
                 self.log("warn", label, f"获取自定义文件夹列表失败（跳过）：{exc}")
-        result = sorted(names)
-        self._emit_extra("folders", result)
-        return result
+        self._record_account_folders(fresh_by_acc)
+        union = sorted({n for names in self.custom_folders_by_acc.values() for n in names})
+        self._emit_extra("folders", union)
+        return union
 
     def load_custom_folder(self, folder_name: str) -> list[MailItem]:
         """读取某个自定义文件夹里的邮件（只读展示，不自动移动其中邮件）。失败账号保留其上次数据。"""

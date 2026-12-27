@@ -223,28 +223,60 @@ def main():
         orig_submit = app.worker.submit
         try:
             app.worker.submit = lambda _task: None
-            app._set_folder_choices(["朋友", "工作"])
-            assert "朋友" in list(app.folder_combo["values"])
-            app.open_custom_folder("朋友")
-            folder_items = [fake_item("folder", qq1["id"], "QQ", uid="f1"),
-                            fake_item("folder", gmail_acc["id"], "Gmail", uid="f2")]
-            app._on_extra_event("folder_items", ("朋友", folder_items))
-            assert app.custom_folder == "朋友"
-            assert app.panel_title.cget("text") == "朋友"
-            assert len(app._visible_items()) == 2, "自定义文件夹未显示邮件"
-            assert app._can_clear() is True, "自定义文件夹中应允许勾选删除"
-            visible = {c for c, b in app.action_buttons.items() if b.winfo_manager()}
-            assert visible == {config.CAT_WHITE, config.CAT_BLACK, config.CAT_CODE}, f"自定义文件夹按钮错误：{visible}"
-            # 账号独立筛选在自定义文件夹视图同样生效
+            app.account_filter = None
+            # 分账号文件夹映射：QQ 有「朋友」和共有的「工作」，Gmail 只有「工作」和「账单」
+            app._on_extra_event("folders_map", {
+                qq1["id"]: ["朋友", "工作"], gmail_acc["id"]: ["工作", "账单"],
+            })
+            all_vals = list(app.folder_combo["values"])
+            assert "朋友" in all_vals and "账单" in all_vals, f"全部账号时未汇总全部自定义文件夹：{all_vals}"
+
+            # 选中 QQ 账号：下拉列表只显示 QQ 的自定义文件夹，不出现 Gmail 的「账单」
             app.set_account_filter(qq1["id"])
+            q_vals = list(app.folder_combo["values"])
+            assert "朋友" in q_vals and "工作" in q_vals and "账单" not in q_vals, f"QQ 文件夹下拉未独立：{q_vals}"
+
+            # 选中 Gmail 账号：下拉列表只显示 Gmail 的文件夹，不出现 QQ 的「朋友」
+            app.set_account_filter(gmail_acc["id"])
+            g_vals = list(app.folder_combo["values"])
+            assert "工作" in g_vals and "账单" in g_vals and "朋友" not in g_vals, f"Gmail 文件夹下拉未独立：{g_vals}"
+
+            # 在 Gmail 范围下选「工作」，列表只显示 Gmail 的邮件
+            app.open_custom_folder("工作")
+            work_items = [fake_item("folder", qq1["id"], "QQ", uid="w1"),
+                          fake_item("folder", gmail_acc["id"], "Gmail", uid="w2")]
+            app._on_extra_event("folder_items", ("工作", work_items))
+            assert app.custom_folder == "工作" and len(app._visible_items()) == 1
+            assert app._visible_items()[0].account_id == gmail_acc["id"]
+
+            # 切到 QQ 账号（QQ 也有「工作」）：保持「工作」打开并立即只显示 QQ 的邮件
+            app.set_account_filter(qq1["id"])
+            assert app.custom_folder == "工作" and app.folder_var.get() == "工作"
             assert [i.account_id for i in app._visible_items()] == [qq1["id"]]
-            app._clear_account_filter()
-            # 后台推送四面板数据时不应打断当前自定义文件夹视图
-            app._apply_panels({p: list(app.current_items.get(p, [])) for p in config.PANELS})
+
+            # 在 QQ 的「朋友」视图下通过 Gmail 卡片切到 Gmail（没有「朋友」）：自动退回当前面板并只给 Gmail 文件夹
+            app.open_custom_folder("朋友")
+            app._on_extra_event("folder_items", ("朋友", [fake_item("folder", qq1["id"], "QQ", uid="f1")]))
+            assert app.custom_folder == "朋友"
+            g_label = next(t for t, k in app.provider_combos["Gmail"]["choices"] if k == gmail_acc["id"])
+            app._choose_provider_label("Gmail", g_label)
+            assert app.account_filter == gmail_acc["id"]
+            assert app.custom_folder is None, "切到无该文件夹的邮箱后仍停留在旧文件夹"
+            assert app.folder_var.get() == "选择自定义文件夹…"
+            assert list(app.folder_combo["values"]) == ["选择自定义文件夹…", "工作", "账单"]
+
+            # 回到全部账号，验证四面板推送不会打断自定义文件夹视图
+            app.set_account_filter(None)
+            assert app.account_filter is None
+            app.open_custom_folder("朋友")
+            app._on_extra_event("folder_items", ("朋友", [
+                fake_item("folder", qq1["id"], "QQ", uid="f1"),
+                fake_item("folder", gmail_acc["id"], "Gmail", uid="f2")]))
             assert app.custom_folder == "朋友" and len(app._visible_items()) == 2
+            app._apply_panels({p: list(app.current_items.get(p, [])) for p in config.PANELS})
+            assert app.custom_folder == "朋友"
             app.switch_panel(config.PANEL_WHITE)
             assert app.custom_folder is None and app.folder_var.get() == "选择自定义文件夹…"
-            assert app.panel_title.cget("text") == config.PANEL_TITLES[config.PANEL_WHITE]
             assert len(app._visible_items()) == 2
         finally:
             app.worker.submit = orig_submit

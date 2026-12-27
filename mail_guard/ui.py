@@ -16,7 +16,8 @@ from . import config
 from .classifier import root_domain
 from .engine import Engine
 from .imap_client import IMAPSession
-from .card_style import render_card, CARD_W, CARD_H, PILL_X, PILL_W, BTN_X, BTN_W, DOT_ONLINE
+from .card_style import (render_card, render_filter_chip, CARD_W, CARD_H, FILTER_CHIP_H,
+                         PILL_X, PILL_W, BTN_X, BTN_W, DOT_ONLINE)
 
 try:
     import qrcode
@@ -556,6 +557,7 @@ class App(tk.Tk):
         self._panels_job = None
         self.custom_folder: str | None = None
         self.custom_items: list = []
+        self.custom_folders_by_acc: dict[str, list[str]] = {}
         self._custom_loading = False
         self._folder_reload_queued = False
 
@@ -576,9 +578,11 @@ class App(tk.Tk):
         self.engine.on_extra = lambda kind, payload: emit("extra", (kind, payload))
         self.worker = Worker(self.engine, emit)
         self.engine.should_yield = self.worker.has_urgent
+        self.custom_folders_by_acc = {k: list(v) for k, v in self.engine.custom_folders_by_acc.items()}
         self._build_ui()
         self.refresh_account_bar()
         self.switch_panel(config.PANEL_CODE)
+        self._refresh_folder_dropdown()
         self.append_log("info", "系统", "软件已启动，名单与已处理 UID 已从本地加载")
         if not storage.get_accounts():
             self.append_log("warn", "系统", "尚未添加邮箱账号，请点击右上角【账号管理】添加（仅使用授权码）")
@@ -716,6 +720,8 @@ class App(tk.Tk):
         self.folder_combo["values"] = ["选择自定义文件夹…"]
         self.folder_combo.pack(padx=12, pady=(0, 4), fill="x")
         self.folder_combo.bind("<<ComboboxSelected>>", self._on_folder_combo_selected)
+        # 禁止滚轮在鼠标悬停时悄悄改选文件夹，避免误触发网络读取
+        self.folder_combo.bind("<MouseWheel>", lambda _e: "break")
 
         tip = tk.Label(
             nav,
@@ -902,6 +908,7 @@ class App(tk.Tk):
         for w in self.chip_frame.winfo_children():
             w.destroy()
         self.provider_combos.clear()
+        self._all_chip = None
         self._make_filter_chip("全部账号", None)
         if not groups:
             tk.Label(self.chip_frame, text="暂无账号 — 请在【账号管理】中添加 QQ / Gmail / Yahoo 日本 / Hotmail 日本邮箱（仅授权码）",
@@ -990,7 +997,7 @@ class App(tk.Tk):
         current_key = self._selected_filter_key(provider)
         for label, key in info["choices"]:
             prefix = "✓ " if key == current_key else "    "
-            menu.add_command(label=prefix + label.replace("● ", "").replace("○ ", ""),
+            menu.add_command(label=prefix + label,
                              command=lambda t=label: self._choose_provider_label(provider, t))
         info["menu"] = menu
         x = info["frame"].winfo_rootx() + PILL_X
@@ -1020,9 +1027,9 @@ class App(tk.Tk):
             accs = groups.get(provider, [])
             choices: list[tuple[str, str]] = [(f"全部 {info['tag']}（{len(accs)}）", "provider:" + provider)]
             for acc in accs:
-                mark = "●" if self._account_state(acc) == "online" else "○"
+                # 状态已由胶囊右侧的绿/红/灰圆点展示，文字里不再重复放黑色圆点，避免排版杂乱
                 suffix = "" if acc.get("enabled", True) else "（停用）"
-                choices.append((f"{mark} {self.engine.account_label(acc)}{suffix}", acc["id"]))
+                choices.append((f"{self.engine.account_label(acc)}{suffix}", acc["id"]))
             info["choices"] = choices
             info["combo"]["values"] = [text for text, _ in choices]
             keys = [key for _, key in choices]
@@ -1041,17 +1048,32 @@ class App(tk.Tk):
             info["active"] = self.account_filter is not None and (
                 self.account_filter == "provider:" + provider or self.account_filter in keys[1:])
             self._redraw_provider_card(info)
+        self._refresh_all_chip()
 
     def _make_filter_chip(self, text, account_id):
-        active = self.account_filter == account_id
-        chip = tk.Frame(self.chip_frame, bg="#EAF1FF" if active else "#FFFFFF",
-                        highlightthickness=1, highlightbackground="#B9D0FF" if active else BORDER, padx=10, pady=2)
-        lbl = tk.Label(chip, text=text, bg=chip["bg"], fg=PRIMARY if active else MUTED,
-                       font=("Microsoft YaHei UI", 9, "bold" if active else "normal"), cursor="hand2")
-        lbl.pack(side="left")
-        chip.pack(side="left", padx=4, pady=4)
-        for w in (chip, lbl):
-            w.bind("<Button-1>", lambda _=None, aid=account_id: self.set_account_filter(aid))
+        pad_y = int((CARD_H - FILTER_CHIP_H) / 2) + 1  # 卡片 pack 的 pady=1，保证与卡片垂直中线完全对齐
+        chip = tk.Canvas(self.chip_frame, height=FILTER_CHIP_H, width=90, bg="#FAFBFE",
+                         highlightthickness=0, bd=0, cursor="hand2")
+        chip.pack(side="left", padx=(2, 12), pady=pad_y)
+        self._all_chip = {"canvas": chip, "text": text, "account_id": account_id,
+                          "photo": None, "render_key": None, "img_item": chip.create_image(0, 0, anchor="nw")}
+        chip.bind("<Button-1>", lambda _=None, aid=account_id: self.set_account_filter(aid))
+        self._refresh_all_chip()
+
+    def _refresh_all_chip(self):
+        info = getattr(self, "_all_chip", None)
+        if not info:
+            return
+        active = self.account_filter == info["account_id"]
+        key = (active, info["text"])
+        if info["render_key"] == key:
+            return
+        info["render_key"] = key
+        pil_img = render_filter_chip(info["text"], active)
+        info["canvas"].configure(width=pil_img.width, height=pil_img.height)
+        photo = ImageTk.PhotoImage(pil_img)
+        info["photo"] = photo
+        info["canvas"].itemconfigure(info["img_item"], image=photo)
 
     def _selected_filter_key(self, provider: str) -> str:
         info = self.provider_combos.get(provider)
@@ -1063,7 +1085,8 @@ class App(tk.Tk):
     def _on_provider_selected(self, provider: str):
         self.account_filter = self._selected_filter_key(provider)
         self.refresh_account_bar()
-        self._render_table()
+        self._refresh_folder_dropdown()
+        self._render_table(keep_selection=True)
 
     def reconnect_provider(self, provider: str):
         key = self._selected_filter_key(provider)
@@ -1075,19 +1098,22 @@ class App(tk.Tk):
         else:
             self.worker.submit(("scan_account", key))
         self.refresh_account_bar()
-        self._render_table()
+        self._refresh_folder_dropdown()
+        self._render_table(keep_selection=True)
 
     def _clear_account_filter(self):
         if not self.account_filter:
             return
         self.account_filter = None
         self.refresh_account_bar()
+        self._refresh_folder_dropdown()
         self._render_table(keep_selection=True)
 
     def set_account_filter(self, account_id):
         self.account_filter = None if account_id == self.account_filter else account_id
         self.refresh_account_bar()
-        self._render_table()
+        self._refresh_folder_dropdown()
+        self._render_table(keep_selection=True)
 
     def _update_status_message(self):
         accounts = [a for a in self.active_accounts if a.get("enabled", True)]
@@ -1113,17 +1139,57 @@ class App(tk.Tk):
         if val and val != "选择自定义文件夹…":
             self.open_custom_folder(val)
 
-    def _set_folder_choices(self, names):
-        vals = ["选择自定义文件夹…"] + [n for n in names if n]
+    def _scoped_folder_names(self) -> list[str]:
+        """当前账号筛选范围内实际存在的自定义文件夹：
+        - 全部账号：所有启用账号自定义文件夹的并集；
+        - 全部 QQ / 全部 Gmail 等服务商筛选：该服务商账号自定义文件夹的并集；
+        - 单个账号：只列该邮箱自己的自定义文件夹。
+        """
+        f = self.account_filter
+        by_acc = self.custom_folders_by_acc
+        if not f:
+            return sorted({n for names in by_acc.values() for n in names if n})
+        if f.startswith("provider:"):
+            provider = f.split(":", 1)[1]
+            acc_ids = [a["id"] for a in (self.active_accounts or self.storage.get_accounts())
+                       if a.get("provider") == provider and a.get("enabled", True)]
+            return sorted({n for aid in acc_ids for n in by_acc.get(aid, []) if n})
+        return sorted(set(by_acc.get(f, [])))
+
+    def _refresh_folder_dropdown(self, explicit_names: list[str] | None = None):
+        """按当前选中的邮箱刷新自定义文件夹下拉列表；若正在查看的文件夹不属于新邮箱则退回原面板。"""
+        if not hasattr(self, "folder_combo"):
+            return
+        if explicit_names is not None:
+            names = [n for n in explicit_names if n]
+        else:
+            names = self._scoped_folder_names()
+        vals = ["选择自定义文件夹…"] + names
         self.folder_combo["values"] = vals
         if self.custom_folder is None:
             self.folder_var.set(vals[0])
-        else:
+        elif self.custom_folder in vals:
             self.folder_var.set(self.custom_folder)
+        else:
+            prev = self.custom_folder
+            self.switch_panel(self.current_panel)
+            self.status_label.config(text=f"当前所选邮箱没有文件夹【{prev}】，已返回原面板（请重新选择该邮箱的文件夹）")
+
+    def _set_folder_choices(self, names):
+        self._refresh_folder_dropdown(explicit_names=list(names))
 
     def _on_extra_event(self, kind: str, payload):
-        if kind == "folders":
-            self._set_folder_choices(payload)
+        if kind == "folders_map":
+            if isinstance(payload, dict):
+                self.custom_folders_by_acc = {str(k): list(v) for k, v in payload.items()
+                                              if isinstance(v, (list, tuple))}
+            self._refresh_folder_dropdown()
+        elif kind == "folders":
+            # 兼容旧的并集推送：仅在尚未拿到分账号数据时使用，避免把别的邮箱文件夹混进当前账号
+            if not self.custom_folders_by_acc:
+                self._set_folder_choices(payload)
+            else:
+                self._refresh_folder_dropdown()
         elif kind == "folder_items":
             folder_name, items = payload
             if self.custom_folder and folder_name == self.custom_folder:

@@ -61,6 +61,15 @@ def _draw_centered_text(d: ImageDraw.ImageDraw, box, text, font, fill):
     d.text((cx - tw / 2 - bbox[0], cy - th / 2 - bbox[1]), text, font=font, fill=fill)
 
 
+def _draw_left_vcenter_text(d: ImageDraw.ImageDraw, x_px: float, box_y, text, font, fill):
+    """固定左内边距、垂直居中绘制文字，避免短文字在胶囊里左右偏移显得“歪”。"""
+    _x0, y0, _x1, y1 = box_y
+    bbox = d.textbbox((0, 0), text, font=font)
+    th = bbox[3] - bbox[1]
+    cy = (y0 + y1) * SS / 2
+    d.text((x_px * SS - bbox[0], cy - th / 2 - bbox[1]), text, font=font, fill=fill)
+
+
 def _fit_text(d: ImageDraw.ImageDraw, text: str, font, max_w_px: float) -> str:
     if d.textlength(text, font=font) <= max_w_px * SS:
         return text
@@ -119,21 +128,23 @@ def render_card(provider: str, text: str, dot_color: str = DOT_ONLINE,
 
     _draw_envelope(d, provider)
 
-    # 白色下拉胶囊
+    # 白色下拉胶囊：文字固定左内边距（12px），箭头固定在右侧（距右缘约 11px），左右留白对称不“歪”
     pill_fill = "#F8FAFF" if hover == "pill" else "#FFFFFF"
-    _rr(d, (PILL_X, (CARD_H - PILL_H) / 2, PILL_X + PILL_W, (CARD_H + PILL_H) / 2),
-        6.5, fill=pill_fill, outline=PILL_BORDER, width=0.9)
-    font = _font(12)
-    shown = _fit_text(d, text, font, PILL_W - 26)
     py0 = (CARD_H - PILL_H) / 2
     py1 = (CARD_H + PILL_H) / 2
-    _draw_centered_text(d, (PILL_X + 4, py0, PILL_X + PILL_W - 16, py1), shown, font, TEXT_COLOR)
+    _rr(d, (PILL_X, py0, PILL_X + PILL_W, py1),
+        6.5, fill=pill_fill, outline=PILL_BORDER, width=0.9)
+    font = _font(12)
+    pad_left = 12
+    ax = PILL_X + PILL_W - 14  # 箭头中心
+    text_max_w = (ax - 8) - (PILL_X + pad_left)
+    shown = _fit_text(d, text, font, text_max_w)
+    _draw_left_vcenter_text(d, PILL_X + pad_left, (0, py0, 0, py1), shown, font, TEXT_COLOR)
 
     # 下拉箭头（干净的两段折线）
-    ax = PILL_X + PILL_W - 12
-    ay = CARD_H / 2 - 1
-    d.line(((ax - 3.2) * SS, (ay - 1.6) * SS, ax * SS, (ay + 1.8) * SS, (ax + 3.2) * SS, (ay - 1.6) * SS),
-           fill=CHEVRON_COLOR, width=int(1.2 * SS), joint="curve")
+    ay = CARD_H / 2
+    d.line(((ax - 3.4) * SS, (ay - 1.8) * SS, ax * SS, (ay + 1.8) * SS, (ax + 3.4) * SS, (ay - 1.8) * SS),
+           fill=CHEVRON_COLOR, width=max(1, int(1.3 * SS)), joint="curve")
 
     # 状态圆点
     _rr(d, (DOT_CX - DOT_R, CARD_H / 2 - DOT_R, DOT_CX + DOT_R, CARD_H / 2 + DOT_R), DOT_R, fill=dot_color)
@@ -145,3 +156,26 @@ def render_card(provider: str, text: str, dot_color: str = DOT_ONLINE,
     _draw_centered_text(d, (BTN_X, by0, BTN_X + BTN_W, by1), "重连", font, "#333942")
 
     return img.resize((CARD_W, CARD_H), Image.LANCZOS)
+
+
+FILTER_CHIP_H = 28
+
+
+def render_filter_chip(text: str = "全部账号", active: bool = False) -> Image.Image:
+    """绘制与账号卡片垂直居中对齐的圆角「全部账号」按钮。"""
+    font = _font(12)
+    tmp = Image.new("RGBA", (10, 10), (0, 0, 0, 0))
+    d_tmp = ImageDraw.Draw(tmp)
+    tw = d_tmp.textlength(text, font=font) / SS
+    w = max(78, int(tw + 28))
+    W, H = w * SS, FILTER_CHIP_H * SS
+    img = Image.new("RGBA", (W, H), (0, 0, 0, 0))
+    d = ImageDraw.Draw(img)
+    fill = "#E8F0FF" if active else "#FFFFFF"
+    border = "#3662E3" if active else "#D6DFEA"
+    tcol = "#1D4ED8" if active else "#475569"
+    _rr(d, (0.6, 0.6, w - 0.6, FILTER_CHIP_H - 0.6), 9, fill=fill, outline=border, width=1.2 if active else 1.0)
+    _draw_centered_text(d, (0, 0, w, FILTER_CHIP_H), text, font, tcol)
+    out = img.resize((w, FILTER_CHIP_H), Image.LANCZOS)
+    out.info["w"] = w
+    return out
